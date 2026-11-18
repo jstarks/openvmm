@@ -1475,6 +1475,7 @@ impl InitializedVm {
                 !cfg.disable_guest_memory_locking && proto.supports_guest_memory_locking(),
             )
             .vtl0_alias_map(vtl0_alias_map)
+            .write_tracker(proto.memory_write_tracker())
             .supports_memory_fault_resolution(supports_memory_fault_resolution)
             .x86_legacy_support(
                 matches!(cfg.load_mode, LoadMode::Pcat { .. }) || cfg.chipset.with_hyperv_vga,

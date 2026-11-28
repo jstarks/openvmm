@@ -46,9 +46,7 @@ pub enum Error {
     TimerConfiguration(&'static str),
     #[error("unenlightened X64 UEFI requires backend-reported TSC and local APIC frequencies")]
     TimerClocksUnavailable,
-    #[error(
-        "loader-supplied X64 timers require firmware interface 2.1 or newer with X64 timer support"
-    )]
+    #[error("loader-supplied timers require X64 firmware interface major 2, minor 1 or newer")]
     TimerInterface,
 }
 
@@ -116,11 +114,9 @@ fn timer_information(
 fn check_timer_interface(image: &[u8]) -> Result<(), Error> {
     let version = loader::uefi::firmware_version::find_in_firmware_image(image)
         .map_err(Error::FirmwareVersion)?;
-    if version.is_some_and(|v| {
-        v.interface_version_major == 2
-            && v.interface_version_minor >= 1
-            && v.flags & uefi_specs::hyperv::firmware_version::FLAG_X64_TIMER_CONFIG != 0
-    }) {
+    if cfg!(guest_arch = "x86_64")
+        && version.is_some_and(|v| v.interface_version_major == 2 && v.interface_version_minor >= 1)
+    {
         Ok(())
     } else {
         Err(Error::TimerInterface)
@@ -314,9 +310,6 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         .with_disable_sha1_pcr(settings.disable_sha1_pcr);
 
     let mut cfg = config::Blob::new();
-    if let Some(timer) = timer {
-        cfg.add(&timer);
-    }
     cfg.add(&config::BiosInformation {
         bios_size_pages: (IMAGE_SIZE / HV_PAGE_SIZE) as u32,
         flags: 0,
@@ -344,6 +337,10 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         },
     })
     .add(&flags);
+
+    if let Some(timer) = timer {
+        cfg.add(&timer);
+    }
 
     // Emit the SMBIOS configuration: the system UUID (as the VM's `BiosGuid`)
     // plus any overridden Type 1 strings. Rejects overrides the firmware can't
@@ -561,24 +558,28 @@ mod tests {
 
     #[test]
     fn timer_profile_requires_an_advertised_interface() {
-        for interface in [None, Some((1, 0)), Some((2, 0))] {
+        for interface in [None, Some((1, 0)), Some((2, 0)), Some((3, 1))] {
+            let image = firmware_image(interface);
+            assert!(check_firmware_version(&image, true).is_ok());
             assert!(matches!(
-                check_timer_interface(&firmware_image(interface)),
+                check_timer_interface(&image),
                 Err(Error::TimerInterface)
             ));
         }
-        assert!(matches!(
-            check_timer_interface(&firmware_image(Some((2, 1)))),
-            Err(Error::TimerInterface)
-        ));
         for minor in [1, 2] {
-            assert!(
-                check_timer_interface(&firmware_image_with_flags(
-                    Some((2, minor)),
-                    firmware_version::FLAG_X64_TIMER_CONFIG,
-                ))
-                .is_ok()
-            );
+            for flags in [
+                0,
+                firmware_version::FLAG_DIRTY | firmware_version::FLAG_OFFICIAL,
+                0x8000_0000,
+            ] {
+                let result =
+                    check_timer_interface(&firmware_image_with_flags(Some((2, minor)), flags));
+                if cfg!(guest_arch = "x86_64") {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(Error::TimerInterface)));
+                }
+            }
         }
     }
 

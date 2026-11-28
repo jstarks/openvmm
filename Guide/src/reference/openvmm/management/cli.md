@@ -159,8 +159,8 @@ describes the source definitions.
 
   Unenlightened X64 UEFI (`--no-hv`) obtains guest clock frequencies from the
   hypervisor backend automatically. It requires a backend that reports both
-  clocks and a legacy-C image advertising loader timer support with firmware
-  interface 2.1 or newer, even with `force_firmware_version`.
+  clocks and an X64 image with firmware interface major 2, minor 1 or newer,
+  even with `force_firmware_version`.
 
   With IGVM `personality=openhcl`, `--uefi` configures the UEFI firmware
   that OpenHCL loads into VTL0. All options except `firmware` and

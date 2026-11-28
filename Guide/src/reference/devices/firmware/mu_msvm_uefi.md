@@ -42,8 +42,8 @@ image.
 
 ## Unenlightened X64 timer inputs
 
-For unenlightened X64 bring-up, a legacy-C image with interface 2.1 and the
-loader timer capability accepts clock frequencies supplied by the hypervisor
+For unenlightened X64 bring-up, an image with interface major 2, minor 1 or newer
+accepts clock frequencies supplied by the hypervisor
 backend at load time:
 
 ```bash
@@ -52,7 +52,7 @@ openvmm --hypervisor strudel --no-hv --no-vmbus \
 ```
 
 OpenVMM reads the partition's guest-visible TSC and undivided local APIC
-frequencies from `virt` capabilities, then validates them and the firmware capability.
+frequencies from `virt` capabilities, then validates them and the firmware interface.
 Strudel reports its 1 GHz TSC and 100 MHz local APIC clock. No manual frequency
 options or host-clock assumptions are needed. Backends that cannot report both
 clocks cannot use this unenlightened firmware profile.

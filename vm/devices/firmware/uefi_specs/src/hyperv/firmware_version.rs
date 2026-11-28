@@ -19,8 +19,6 @@ pub const HEADER_SIZE: usize = 80;
 pub const FLAG_DIRTY: u32 = 1;
 /// The firmware was produced by the official build pipeline.
 pub const FLAG_OFFICIAL: u32 = 2;
-/// The X64 firmware supports loader-supplied unenlightened clock inputs.
-pub const FLAG_X64_TIMER_CONFIG: u32 = 4;
 
 /// Packed `MSVM_FIRMWARE_VERSION_INFO` record.
 #[repr(C)]

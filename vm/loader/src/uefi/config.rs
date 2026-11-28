@@ -411,8 +411,9 @@ pub struct Mmio {
 #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct MmioRanges(pub [Mmio; 2]);
 
-/// Optional unenlightened X64 clock inputs. This record must immediately follow
-/// `StructureCount` so firmware can consume it before PEI services exist.
+/// Optional unenlightened X64 clock inputs, readable before PEI services exist.
+/// The complete configuration blob must be populated, mapped and immutable
+/// before firmware entry; this record may appear anywhere after `StructureCount`.
 #[repr(C)]
 #[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct X64TimerInformation {

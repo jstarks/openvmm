@@ -51,8 +51,8 @@ openvmm --hypervisor strudel --no-hv --no-vmbus \
   --uefi firmware=path/to/MSVM.fd
 ```
 
-OpenVMM queries the partition's guest-visible TSC and undivided local APIC
-frequencies through `virt`, then validates them and the firmware capability.
+OpenVMM reads the partition's guest-visible TSC and undivided local APIC
+frequencies from `virt` capabilities, then validates them and the firmware capability.
 Strudel reports its 1 GHz TSC and 100 MHz local APIC clock. No manual frequency
 options or host-clock assumptions are needed. Backends that cannot report both
 clocks cannot use this unenlightened firmware profile.

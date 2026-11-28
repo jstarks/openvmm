@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::partition::HvlitePartition;
 use crate::worker::memory_layout::ChipsetMmioRanges;
 use guestmem::GuestMemory;
 use hvdef::HV_PAGE_SIZE;
@@ -215,7 +214,7 @@ fn check_firmware_version(image: &[u8], force: bool) -> Result<(), Error> {
 /// All inputs needed by [`load_uefi`].
 pub struct LoadUefiParams<'a> {
     pub firmware: &'a std::fs::File,
-    pub partition: &'a dyn HvlitePartition,
+    pub caps: &'a virt::PartitionCapabilities,
     pub gm: &'a GuestMemory,
     pub processor_topology: &'a ProcessorTopology,
     pub mem_layout: &'a MemoryLayout,
@@ -229,7 +228,7 @@ pub struct LoadUefiParams<'a> {
 pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     let LoadUefiParams {
         firmware,
-        partition,
+        caps,
         gm,
         processor_topology,
         mem_layout,
@@ -240,14 +239,10 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     } = *params;
 
     #[cfg(guest_arch = "x86_64")]
-    let frequencies = if settings.hv {
-        None
-    } else {
-        partition.clock_frequencies()
-    };
+    let frequencies = caps.clock_frequencies;
     #[cfg(guest_arch = "aarch64")]
     let frequencies = {
-        let _ = partition;
+        let _ = caps;
         None
     };
     let timer = timer_information(settings.hv, frequencies)?;

@@ -641,6 +641,10 @@ impl EmuHypervisor {
             },
         )?;
         caps.nested_virt = config.nested_virt;
+        caps.clock_frequencies = architectural_apic.then_some(virt::x86::ClockFrequencies {
+            tsc_hz: x86_system::arch::profile::TSC_HZ,
+            apic_hz: strudel::LAPIC_TIMER_HZ,
+        });
         Ok(EmuProtoPartition {
             backend: strudel::Backend::Interpreter,
             chaining: false,
@@ -849,15 +853,6 @@ impl virt::irqcon::IoApicRouting for Control {
 }
 
 impl virt::X86Partition for EmuPartition {
-    fn clock_frequencies(&self) -> Option<virt::x86::ClockFrequencies> {
-        self.control
-            .has_apic
-            .then_some(virt::x86::ClockFrequencies {
-                tsc_hz: x86_system::arch::profile::TSC_HZ,
-                apic_hz: strudel::LAPIC_TIMER_HZ,
-            })
-    }
-
     fn ioapic_routing(&self) -> Arc<dyn virt::irqcon::IoApicRouting> {
         self.control.clone()
     }

@@ -48,7 +48,7 @@ impl X86InitialRegs {
 }
 
 /// Frequencies of the partition's guest-visible x86 clocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Inspect)]
 pub struct ClockFrequencies {
     /// Guest TSC ticks per second of guest virtual time, including any scaling.
     pub tsc_hz: u64,
@@ -67,6 +67,9 @@ pub struct X86PartitionCapabilities {
     pub hv1: bool,
     /// The reference TSC page is available.
     pub hv1_reference_tsc_page: bool,
+    /// Backend-supplied, immutable guest clock rates; `None` when either
+    /// clock is unavailable or its frequency is unknown.
+    pub clock_frequencies: Option<ClockFrequencies>,
     /// Xsave information.
     pub xsave: XsaveCapabilities,
     /// X2apic is supported.
@@ -134,6 +137,7 @@ impl X86PartitionCapabilities {
             vendor: Vendor([0; 12]),
             hv1: false,
             hv1_reference_tsc_page: false,
+            clock_frequencies: None,
             xsave: XsaveCapabilities {
                 features: 0,
                 supervisor_features: 0,

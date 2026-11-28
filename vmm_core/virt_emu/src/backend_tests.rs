@@ -550,7 +550,7 @@ async fn reported_guest_clocks_match_tsc_and_undivided_apic_time(driver: Default
     bytes[CODE as usize..CODE as usize + program.len()].copy_from_slice(&program);
     let (partition, mut binder, _memory, mut keeper) =
         build_profile(&driver, &bytes, VmTime::from_100ns(0), true).await;
-    let clocks = virt::X86Partition::clock_frequencies(partition.as_ref()).unwrap();
+    let clocks = partition.caps().clock_frequencies.unwrap();
     let mut vp = binder.bind().unwrap();
     let mut initial = long_mode_registers(
         owned.core.cpu,
@@ -627,7 +627,7 @@ async fn rdtsc_and_existing_pm_timer_use_the_same_stopped_clock(driver: DefaultD
         bytes[CODE as usize..CODE as usize + program.len()].copy_from_slice(&program);
         let (partition, mut binder, _memory, keeper) =
             build_at_time(&driver, &bytes, VmTime::from_100ns(now)).await;
-        assert!(virt::X86Partition::clock_frequencies(partition.as_ref()).is_none());
+        assert!(partition.caps().clock_frequencies.is_none());
         let time = keeper.builder().build(&driver).await.unwrap();
         let pm = chipset::pm::PowerManagementDevice::new(
             Box::new(|action| panic!("unexpected PM action {action:?}")),

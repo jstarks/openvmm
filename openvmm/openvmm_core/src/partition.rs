@@ -64,10 +64,6 @@ pub trait HvlitePartition: Inspect + Send + Sync + RequestYield {
     /// Gets the partition capabilities.
     fn caps(&self) -> &PartitionCapabilities;
 
-    /// Returns the backend's guest-visible TSC and undivided APIC frequencies.
-    #[cfg(guest_arch = "x86_64")]
-    fn clock_frequencies(&self) -> Option<virt::x86::ClockFrequencies>;
-
     /// Returns a structure that implements the [`VmPartition`] trait.
     fn into_vm_partition(self: Arc<Self>) -> WrappedPartition;
 
@@ -212,11 +208,6 @@ where
 
     fn caps(&self) -> &PartitionCapabilities {
         self.caps()
-    }
-
-    #[cfg(guest_arch = "x86_64")]
-    fn clock_frequencies(&self) -> Option<virt::x86::ClockFrequencies> {
-        ArchPartition::clock_frequencies(self)
     }
 
     fn into_vm_partition(self: Arc<Self>) -> WrappedPartition {

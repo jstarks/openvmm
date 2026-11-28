@@ -509,13 +509,16 @@ impl Hypervisor for EmuHypervisor {
         &'a mut self,
         config: ProtoPartitionConfig<'a>,
     ) -> Result<EmuProtoPartition, Error> {
-        self.partition(config, true, true, true, 1)
+        self.partition(config, true, true, true, 1, false)
     }
 }
 
 /// The strict native executor used by full OpenVMM on supported hosts.
 #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
-pub struct NativeHypervisor;
+pub struct NativeHypervisor {
+    /// Expose the opt-in SEV firmware discovery profile only.
+    pub sev_probe: bool,
+}
 
 #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
 impl Hypervisor for NativeHypervisor {
@@ -543,7 +546,7 @@ impl Hypervisor for NativeHypervisor {
         } else {
             1
         };
-        let mut proto = EmuHypervisor.partition(config, true, true, true, max_vps)?;
+        let mut proto = EmuHypervisor.partition(config, true, true, true, max_vps, self.sev_probe)?;
         proto.backend = strudel::Backend::Native;
         proto.chaining = true;
         Ok(proto)
@@ -556,7 +559,7 @@ impl EmuHypervisor {
         &'a mut self,
         config: ProtoPartitionConfig<'a>,
     ) -> Result<EmuProtoPartition, Error> {
-        self.partition(config, false, false, false, 1)
+        self.partition(config, false, false, false, 1, false)
     }
 
     /// Diagnostic SVM profile without nested paging, optionally also without NRIPS.
@@ -565,7 +568,7 @@ impl EmuHypervisor {
         config: ProtoPartitionConfig<'_>,
         nrips: bool,
     ) -> Result<EmuProtoPartition, Error> {
-        self.partition(config, true, nrips, false, 1)
+        self.partition(config, true, nrips, false, 1, false)
     }
 
     #[cfg(all(
@@ -578,7 +581,7 @@ impl EmuHypervisor {
         &mut self,
         config: ProtoPartitionConfig<'_>,
     ) -> Result<EmuProtoPartition, Error> {
-        let mut proto = self.partition(config, true, false, false, 4)?;
+        let mut proto = self.partition(config, true, false, false, 4, false)?;
         proto.backend = strudel::Backend::Native;
         proto.chaining = true;
         Ok(proto)
@@ -591,10 +594,12 @@ impl EmuHypervisor {
         nrips: bool,
         npt: bool,
         max_vps: usize,
+        sev_probe: bool,
     ) -> Result<EmuProtoPartition, Error> {
         if !(1..=max_vps).contains(&config.processor_topology.vps().len())
             || config.hv_config.is_some()
             || (config.nested_virt && !architectural_apic)
+            || (sev_probe && !config.nested_virt)
             || !matches!(config.isolation, ProtoPartitionIsolation::None)
         {
             return Err(Error::Profile(
@@ -620,6 +625,7 @@ impl EmuHypervisor {
             x86_system::arch::svm::State {
                 nrips,
                 npt,
+                sev_probe,
                 ..x86_system::arch::svm::BASIC
             }
         } else {

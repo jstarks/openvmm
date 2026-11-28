@@ -18,9 +18,11 @@ impl vm_resource::ResolveResource<HypervisorKind, StrudelHandle> for StrudelReso
     type Output = ResolvedHypervisorBackend;
     type Error = std::convert::Infallible;
 
-    fn resolve(&self, _: StrudelHandle, _: ()) -> Result<Self::Output, Self::Error> {
+    fn resolve(&self, handle: StrudelHandle, _: ()) -> Result<Self::Output, Self::Error> {
         Ok(ResolvedHypervisorBackend::new(
-            virt_emu::backend::NativeHypervisor,
+            virt_emu::backend::NativeHypervisor {
+                sev_probe: handle.sev_probe,
+            },
         ))
     }
 }

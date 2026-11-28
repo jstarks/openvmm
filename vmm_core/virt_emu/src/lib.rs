@@ -22,6 +22,8 @@ pub mod write_watch;
 #[cfg(any(guest_is_native, windows, target_os = "linux"))]
 pub mod backend;
 
+pub mod psp;
+
 #[cfg(all(test, any(guest_is_native, windows, target_os = "linux")))]
 mod shared_mmu_tests;
 

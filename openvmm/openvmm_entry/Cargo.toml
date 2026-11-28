@@ -12,6 +12,7 @@ default = ["ttrpc", "grpc"]
 grpc = ["mesh_rpc/grpc"]
 otel = ["dep:otel_tracing"]
 ttrpc = []
+snp-prototype = ["dep:virt_emu"]
 
 [dependencies]
 chipset_resources.workspace = true
@@ -28,6 +29,7 @@ openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
 otel_tracing = { workspace = true, optional = true }
 vmm_core_defs.workspace = true
+virt_emu = { workspace = true, optional = true }
 vnc_worker_defs.workspace = true
 openvmm_pcat_locator.workspace = true
 openvmm_ttrpc_vmservice.workspace = true

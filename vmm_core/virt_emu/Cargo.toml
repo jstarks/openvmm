@@ -23,6 +23,7 @@ required-features = ["perf"]
 
 [dependencies]
 async-trait.workspace = true
+sha2.workspace = true
 guestmem.workspace = true
 memory_range.workspace = true
 virt.workspace = true
@@ -55,7 +56,6 @@ loader.workspace = true
 vm_loader.workspace = true
 vmm_core.workspace = true
 serde_json = { workspace = true, features = ["std"] }
-sha2.workspace = true
 test_with_tracing.workspace = true
 pal_async.workspace = true
 state_unit.workspace = true

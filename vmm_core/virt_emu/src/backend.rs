@@ -509,7 +509,7 @@ impl Hypervisor for EmuHypervisor {
         &'a mut self,
         config: ProtoPartitionConfig<'a>,
     ) -> Result<EmuProtoPartition, Error> {
-        self.partition(config, true, true, true, 1, false)
+        self.partition(config, true, true, true, 1, (false, false))
     }
 }
 
@@ -518,6 +518,8 @@ impl Hypervisor for EmuHypervisor {
 pub struct NativeHypervisor {
     /// Expose the opt-in SEV firmware discovery profile only.
     pub sev_probe: bool,
+    /// Reserve and expose the experimental SNP host profile.
+    pub snp_bootstrap: bool,
 }
 
 #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
@@ -546,7 +548,9 @@ impl Hypervisor for NativeHypervisor {
         } else {
             1
         };
-        let mut proto = EmuHypervisor.partition(config, true, true, true, max_vps, self.sev_probe)?;
+        let mut proto = EmuHypervisor.partition(
+            config, true, true, true, max_vps, (self.sev_probe, self.snp_bootstrap),
+        )?;
         proto.backend = strudel::Backend::Native;
         proto.chaining = true;
         Ok(proto)
@@ -559,7 +563,7 @@ impl EmuHypervisor {
         &'a mut self,
         config: ProtoPartitionConfig<'a>,
     ) -> Result<EmuProtoPartition, Error> {
-        self.partition(config, false, false, false, 1, false)
+        self.partition(config, false, false, false, 1, (false, false))
     }
 
     /// Diagnostic SVM profile without nested paging, optionally also without NRIPS.
@@ -568,7 +572,7 @@ impl EmuHypervisor {
         config: ProtoPartitionConfig<'_>,
         nrips: bool,
     ) -> Result<EmuProtoPartition, Error> {
-        self.partition(config, true, nrips, false, 1, false)
+        self.partition(config, true, nrips, false, 1, (false, false))
     }
 
     #[cfg(all(
@@ -581,7 +585,7 @@ impl EmuHypervisor {
         &mut self,
         config: ProtoPartitionConfig<'_>,
     ) -> Result<EmuProtoPartition, Error> {
-        let mut proto = self.partition(config, true, false, false, 4, false)?;
+        let mut proto = self.partition(config, true, false, false, 4, (false, false))?;
         proto.backend = strudel::Backend::Native;
         proto.chaining = true;
         Ok(proto)
@@ -594,12 +598,13 @@ impl EmuHypervisor {
         nrips: bool,
         npt: bool,
         max_vps: usize,
-        sev_probe: bool,
+        (sev_probe, snp_bootstrap): (bool, bool),
     ) -> Result<EmuProtoPartition, Error> {
         if !(1..=max_vps).contains(&config.processor_topology.vps().len())
             || config.hv_config.is_some()
             || (config.nested_virt && !architectural_apic)
             || (sev_probe && !config.nested_virt)
+            || (snp_bootstrap && (!sev_probe || config.processor_topology.vps().len() != 1))
             || !matches!(config.isolation, ProtoPartitionIsolation::None)
         {
             return Err(Error::Profile(
@@ -626,6 +631,8 @@ impl EmuHypervisor {
                 nrips,
                 npt,
                 sev_probe,
+                rmp_base: if snp_bootstrap { pci_resources::SNP_BOOTSTRAP_RMP_BASE } else { 0 },
+                rmp_end: if snp_bootstrap { pci_resources::SNP_BOOTSTRAP_RMP_END - 1 } else { 0 },
                 ..x86_system::arch::svm::BASIC
             }
         } else {
@@ -694,6 +701,17 @@ impl ProtoPartition for EmuProtoPartition {
         }
         if ram_ranges.is_empty() {
             return Err(Error::Profile("no RAM"));
+        }
+        if self.svm.rmp_base != 0 {
+            let ram_end = ram_ranges.iter().map(|range| range.end()).max().unwrap();
+            if x86_system::arch::snp::RmpLayout::new(self.svm.rmp_base, self.svm.rmp_end, ram_end)
+                .is_err()
+                || !ram_ranges.iter().any(|range| {
+                    range.start() <= self.svm.rmp_base && range.end() > self.svm.rmp_end
+                })
+            {
+                return Err(Error::Profile("SNP bootstrap RMP is not backed by partition RAM"));
+            }
         }
         let control = Arc::new(Control::new(self.architectural_apic, &self.apic_ids));
         let ram = Arc::new(PartitionMemory::for_vps(

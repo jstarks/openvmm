@@ -1094,6 +1094,11 @@ flags:
     #[clap(long, requires("nested_virt"), conflicts_with("pcat"))]
     pub strudel_psp: Option<String>,
 
+    /// Use the experimental one-VP SNP host profile.
+    #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
+    #[clap(long, requires_all(["strudel_psp", "amd_iommu"]))]
+    pub strudel_snp_bootstrap: bool,
+
     /// attach an ide drive (can be passed multiple times)
     ///
     /// Each ide controller has two channels. Each channel can have up to two

@@ -190,6 +190,8 @@ pub struct AmdIommuConfig {
     pub mmio_base: u64,
     /// PCI bus/device/function for the IOMMU.
     pub pci_bdf: (u8, u8, u8),
+    /// Contiguous SNP reverse-map table bounds, with an exclusive end.
+    pub snp_rmp: Option<(u64, u64)>,
 }
 
 /// AMD IOMMU emulator device.
@@ -278,6 +280,7 @@ struct AmdIommuState {
 pub struct IommuSharedState {
     /// Guest memory for reading device/page tables.
     guest_memory: GuestMemory,
+    snp_rmp: Option<(u64, u64)>,
     /// MMIO register state, protected by a RwLock.
     state: RwLock<AmdIommuState>,
     /// MSI interrupt for the IOMMU's own interrupts (completion wait,
@@ -289,9 +292,10 @@ pub struct IommuSharedState {
 
 impl IommuSharedState {
     /// Create new shared state with the given guest memory and MSI interrupt.
-    fn new(guest_memory: GuestMemory, msi_interrupt: Option<Interrupt>) -> Self {
+    fn new(guest_memory: GuestMemory, msi_interrupt: Option<Interrupt>, snp_rmp: Option<(u64, u64)>) -> Self {
         Self {
             guest_memory,
+            snp_rmp,
             state: RwLock::new(AmdIommuState::default()),
             msi_interrupt,
             retranslate_interrupts: iommu_common::RetranslateInterruptsList::new(),
@@ -314,7 +318,7 @@ impl IommuSharedState {
     /// Translate an IOVA to a GPA for the given device.
     pub fn translate(&self, device_id: u16, iova: u64, write: bool) -> Result<u64, IommuFault> {
         let state = self.state.read();
-        self.translate_inner(&state, device_id, iova, write)
+        self.translate_locked(&state, device_id, iova, write)
     }
 
     /// Translate an IOVA while the caller already holds the state read lock.
@@ -329,7 +333,21 @@ impl IommuSharedState {
         iova: u64,
         write: bool,
     ) -> Result<u64, IommuFault> {
-        self.translate_inner(state, device_id, iova, write)
+        let gpa = self.translate_inner(state, device_id, iova, write)?;
+        if let Some((base, end)) = self.snp_rmp {
+            let entry = base + 0x4000 + (gpa >> 12) * 16;
+            if (base..end).contains(&gpa)
+                || (entry < end && !self.guest_memory.read_plain::<u64>(entry).is_ok_and(|low| low & 1 == 0))
+            {
+                return Err(IommuFault::IoPageFault {
+                    device_id,
+                    domain_id: 0,
+                    address: iova,
+                    is_write: write,
+                });
+            }
+        }
+        Ok(gpa)
     }
 
     /// Remap a raw MSI message for the given device.
@@ -1099,7 +1117,7 @@ impl AmdIommuDevice {
             mmio_base,
             static_regions,
             pci_bdf: config.pci_bdf,
-            shared: Arc::new(IommuSharedState::new(guest_memory, msi_interrupt)),
+            shared: Arc::new(IommuSharedState::new(guest_memory, msi_interrupt, config.snp_rmp)),
         }
     }
 
@@ -1129,7 +1147,7 @@ impl AmdIommuDevice {
             MmioRegister::IOMMU_CTRL => state.iommu_ctrl,
             MmioRegister::EXCL_BASE => state.excl_base,
             MmioRegister::EXCL_LIMIT => state.excl_limit,
-            MmioRegister::EXT_FEAT => ADVERTISED_EXT_FEAT,
+            MmioRegister::EXT_FEAT => ADVERTISED_EXT_FEAT | if self.shared.snp_rmp.is_some() { 1 << 63 } else { 0 },
             MmioRegister::EXT_FEAT2 => 0, // No EFR2 features supported.
             MmioRegister::CMD_BUF_HEAD => state.cmd_buf_head,
             MmioRegister::CMD_BUF_TAIL => state.cmd_buf_tail,
@@ -1791,6 +1809,7 @@ mod tests {
         AmdIommuConfig {
             mmio_base: TEST_MMIO_BASE,
             pci_bdf: (0, 0, 0),
+            snp_rmp: None,
         }
     }
 
@@ -1798,6 +1817,28 @@ mod tests {
         let guest_memory = GuestMemory::empty();
         let msi_conn = pci_core::msi::MsiConnection::new();
         AmdIommuDevice::new(guest_memory, test_config(), &msi_conn.target())
+    }
+
+    #[test]
+    fn snp_dma_qualifies_the_resolved_system_page() {
+        let gm = GuestMemory::allocate(0x40000);
+        let msi = pci_core::msi::MsiConnection::new();
+        let mut dev = AmdIommuDevice::new(
+            gm.clone(),
+            AmdIommuConfig {
+                snp_rmp: Some((0x30000, 0x36000)),
+                ..test_config()
+            },
+            &msi.target(),
+        );
+        assert_ne!(mmio_read64(&mut dev, MmioRegister::EXT_FEAT.0 as u64) >> 63, 0);
+        assert_eq!(dev.translate(0, 0x1234, true).unwrap(), 0x1234);
+        gm.write_plain(0x34010, &1u64).unwrap();
+        assert!(dev.translate(0, 0x1234, true).is_err());
+        assert!(dev.translate(0, 0x1234, false).is_err());
+        assert!(dev.translate(0, 0x30000, true).is_err());
+        gm.write_plain(0x34010, &0u64).unwrap();
+        assert_eq!(dev.translate(0, 0x1234, true).unwrap(), 0x1234);
     }
 
     /// Helper to read a 32-bit PCI config register.

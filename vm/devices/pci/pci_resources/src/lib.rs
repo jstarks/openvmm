@@ -32,6 +32,12 @@ impl CanResolveTo<PspHostMemory> for PspHostMemoryKind {
 
 /// PCI resource ID for the explicitly configured Strudel PSP endpoint.
 pub const STRUDEL_PSP_RESOURCE_ID: &str = "strudel_psp";
+/// PCI resource ID for PSP with the experimental SNP platform bootstrap.
+pub const STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID: &str = "strudel_snp_bootstrap";
+/// Base of the reserved RMP within the fixed 512 MiB bootstrap platform.
+pub const SNP_BOOTSTRAP_RMP_BASE: u64 = 508 << 20;
+/// Exclusive end of the reserved RMP.
+pub const SNP_BOOTSTRAP_RMP_END: u64 = 512 << 20;
 
 impl CanResolveTo<ResolvedPciDevice> for PciDeviceHandleKind {
     type Input<'a> = ResolvePciDeviceHandleParams<'a>;

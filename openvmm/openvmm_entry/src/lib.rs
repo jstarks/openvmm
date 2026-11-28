@@ -889,9 +889,27 @@ async fn vm_config_from_command_line(
             opt.hypervisor.as_deref() == Some("strudel"),
             "--strudel-psp requires --hypervisor strudel"
         );
+        #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
+        let bootstrap = opt.strudel_snp_bootstrap;
+        #[cfg(not(guest_arch = "x86_64"))]
+        let bootstrap = false;
+        if bootstrap {
+            anyhow::ensure!(
+                opt.memory_size() == virt_emu::psp::SNP_BOOTSTRAP_RMP_END
+                    && opt.processors == 1
+                    && opt.kernel.0.is_some()
+                    && opt.igvm.is_none()
+                    && opt.restore_snapshot.is_none(),
+                "SNP bootstrap requires one VP, 512 MiB RAM and Linux direct boot",
+            );
+        }
         pcie_devices.push(PcieDeviceConfig {
             port_name: port.clone(),
-            resource: virt_emu::psp::PspHandle.into_resource(),
+            resource: if bootstrap {
+                virt_emu::psp::PspSnpBootstrapHandle.into_resource()
+            } else {
+                virt_emu::psp::PspHandle.into_resource()
+            },
         });
     }
     for (index, cli_cfg) in opt.pcie_remote.iter().enumerate() {
@@ -1581,6 +1599,12 @@ async fn vm_config_from_command_line(
         }
         for extra in &opt.cmdline {
             let _ = write!(&mut cmdline, " {}", extra);
+        }
+        #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
+        if opt.strudel_snp_bootstrap {
+            let base = virt_emu::psp::SNP_BOOTSTRAP_RMP_BASE;
+            let size = virt_emu::psp::SNP_BOOTSTRAP_RMP_END - base;
+            let _ = write!(&mut cmdline, " memmap={size:#x}${base:#x} ccp.psp_init_on_probe=0");
         }
 
         let kernel = fs_err::File::open(
@@ -2962,6 +2986,10 @@ async fn run_control_inner(
     mut opt: Options,
 ) -> anyhow::Result<i32> {
     let hypervisor = match &opt.hypervisor {
+        #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
+        Some(name) if name == "strudel" && opt.strudel_snp_bootstrap => {
+            openvmm_helpers::hypervisor::hypervisor_resource("strudel:snp_bootstrap")?
+        }
         #[cfg(feature = "snp-prototype")]
         Some(name) if name == "strudel" && opt.strudel_psp.is_some() => {
             openvmm_helpers::hypervisor::hypervisor_resource("strudel:sev_probe")?

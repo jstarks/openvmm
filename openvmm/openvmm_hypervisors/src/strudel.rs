@@ -24,11 +24,12 @@ impl HypervisorProbe for StrudelProbe {
     }
 
     fn new_resource(&self, params: &[(&str, &str)]) -> anyhow::Result<Resource<HypervisorKind>> {
-        let sev_probe = match params {
-            [] => false,
-            [("sev_probe", "true")] => true,
+        let (sev_probe, snp_bootstrap) = match params {
+            [] => (false, false),
+            [("sev_probe", "true")] => (true, false),
+            [("snp_bootstrap", "true")] => (true, true),
             _ => anyhow::bail!("unsupported strudel parameters: {params:?}"),
         };
-        Ok(StrudelHandle { sev_probe }.into_resource())
+        Ok(StrudelHandle { sev_probe, snp_bootstrap }.into_resource())
     }
 }

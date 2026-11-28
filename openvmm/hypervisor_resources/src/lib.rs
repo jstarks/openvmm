@@ -91,6 +91,8 @@ pub struct HvfHandle;
 pub struct StrudelHandle {
     /// Enable SEV discovery for PSP mailbox validation, without encrypted ASIDs.
     pub sev_probe: bool,
+    /// Enable the experimental contiguous RMP platform bootstrap.
+    pub snp_bootstrap: bool,
 }
 
 impl ResourceId<HypervisorKind> for StrudelHandle {

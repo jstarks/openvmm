@@ -83,6 +83,8 @@ vm_resource::register_static_resolvers! {
     disklayer_vhdx::resolver::VhdxDiskLayerResolver,
 
     // PCI devices
+    #[cfg(feature = "strudel")]
+    virt_emu::psp::PspResolver,
     cxl::test::resolver::CxlTestDeviceResolver,
     gdma::resolver::GdmaDeviceResolver,
     nvme::resolver::NvmeControllerResolver,

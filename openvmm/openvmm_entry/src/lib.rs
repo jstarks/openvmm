@@ -882,6 +882,18 @@ async fn vm_config_from_command_line(
             resource: config.into_resource(),
         });
     }
+
+    #[cfg(feature = "snp-prototype")]
+    if let Some(port) = &opt.strudel_psp {
+        anyhow::ensure!(
+            opt.hypervisor.as_deref() == Some("strudel"),
+            "--strudel-psp requires --hypervisor strudel"
+        );
+        pcie_devices.push(PcieDeviceConfig {
+            port_name: port.clone(),
+            resource: virt_emu::psp::PspHandle.into_resource(),
+        });
+    }
     for (index, cli_cfg) in opt.pcie_remote.iter().enumerate() {
         tracing::info!(
             port_name = %cli_cfg.port_name,
@@ -2950,6 +2962,10 @@ async fn run_control_inner(
     mut opt: Options,
 ) -> anyhow::Result<i32> {
     let hypervisor = match &opt.hypervisor {
+        #[cfg(feature = "snp-prototype")]
+        Some(name) if name == "strudel" && opt.strudel_psp.is_some() => {
+            openvmm_helpers::hypervisor::hypervisor_resource("strudel:sev_probe")?
+        }
         Some(name) => openvmm_helpers::hypervisor::hypervisor_resource(name)?,
         None => openvmm_helpers::hypervisor::choose_hypervisor()?,
     };

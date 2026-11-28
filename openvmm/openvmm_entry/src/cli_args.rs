@@ -1089,6 +1089,11 @@ flags:
     #[clap(long)]
     pub nested_virt: bool,
 
+    /// Attach the experimental Strudel PSP mailbox to a PCIe port.
+    #[cfg(feature = "snp-prototype")]
+    #[clap(long, requires("nested_virt"), conflicts_with("pcat"))]
+    pub strudel_psp: Option<String>,
+
     /// attach an ide drive (can be passed multiple times)
     ///
     /// Each ide controller has two channels. Each channel can have up to two

@@ -88,7 +88,10 @@ pub struct HvfHandle;
 
 /// Explicit software execution on the restricted Strudel x86-64 backend.
 #[derive(MeshPayload)]
-pub struct StrudelHandle;
+pub struct StrudelHandle {
+    /// Enable SEV discovery for PSP mailbox validation, without encrypted ASIDs.
+    pub sev_probe: bool,
+}
 
 impl ResourceId<HypervisorKind> for StrudelHandle {
     const ID: &'static str = "strudel";

@@ -30,6 +30,11 @@ strudel.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 pci_core.workspace = true
+pci_resources.workspace = true
+device_emulators.workspace = true
+chipset_device.workspace = true
+mesh.workspace = true
+vm_resource.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 hvdef.workspace = true
@@ -42,7 +47,6 @@ smallvec.workspace = true
 sparse_mmap = { workspace = true, optional = true }
 
 [dev-dependencies]
-mesh.workspace = true
 strudel = { workspace = true, features = ["test-support"] }
 x86_decode.workspace = true
 x86_system = { workspace = true, features = ["reference"] }
@@ -54,13 +58,11 @@ sha2.workspace = true
 test_with_tracing.workspace = true
 pal_async.workspace = true
 state_unit.workspace = true
-vm_resource.workspace = true
 vmotherboard.workspace = true
 serial_16550.workspace = true
 serial_16550_resources.workspace = true
 serial_core.workspace = true
 chipset.workspace = true
-chipset_device.workspace = true
 chipset_device_resources.workspace = true
 chipset_resources.workspace = true
 missing_dev.workspace = true

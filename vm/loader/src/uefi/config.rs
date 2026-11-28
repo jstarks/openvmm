@@ -139,6 +139,7 @@ blobtypes! {
     NvdimmCount,
     VpciInstanceFilter,
     Gic,
+    X64TimerInformation,
 }
 
 /// Config structure types.
@@ -194,6 +195,7 @@ pub enum BlobStructureType {
     #[deprecated(note = "use AcpiTable")]
     Iort = 0x27,
     PcieBarApertures = 0x28,
+    X64TimerInformation = 0x29,
 }
 
 //
@@ -408,6 +410,18 @@ pub struct Mmio {
 #[repr(C)]
 #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
 pub struct MmioRanges(pub [Mmio; 2]);
+
+/// Optional unenlightened X64 clock inputs. This record must immediately follow
+/// `StructureCount` so firmware can consume it before PEI services exist.
+#[repr(C)]
+#[derive(Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+pub struct X64TimerInformation {
+    /// TSC frequency in Hz, at least 10 MHz and a multiple of 10 MHz.
+    pub tsc_frequency: u64,
+    /// Local APIC timer frequency in Hz before applying its divide register.
+    pub apic_frequency: u32,
+    pub reserved: u32,
+}
 
 #[repr(C)]
 #[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]

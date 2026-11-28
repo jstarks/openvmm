@@ -152,14 +152,20 @@ describes the source definitions.
   * `enable_memory_protections`: Enable UEFI memory protections.
   * `force_dma_bounce`: Force UEFI to bounce-buffer all DMA traffic.
   * `force_firmware_version`: Continue when a present version record is malformed or declares an incompatible interface version. A missing record only produces a warning.
+  * `tsc_frequency=<HZ>,apic_frequency=<HZ>`: Supply both clock frequencies for
+    unenlightened X64 UEFI (`--no-hv`). TSC must be at least 10 MHz and a multiple
+    of 10 MHz; APIC is its nonzero, undivided timer frequency and must fit 32 bits.
+    This requires an X64 legacy-C image advertising loader timer support with
+    firmware interface 2.1 or newer, even with `force_firmware_version`.
   * `disable_frontpage`: Shut down instead of showing the UEFI front page.
   * `console=<default|com1|com2|none>`: Select the UEFI console.
   * `diagnostics=<default|info|full>`: Select the EFI diagnostics log level.
   * `default_boot_always_attempt`: Attempt the default boot path even if configured boot entries exist and fail.
 
   With IGVM `personality=openhcl`, `--uefi` configures the UEFI firmware
-  that OpenHCL loads into VTL0. All options except `firmware` and
-  `force_firmware_version` are supported in this mode. Those options apply
+  that OpenHCL loads into VTL0. All options except `firmware`,
+  `force_firmware_version`, `tsc_frequency`, and `apic_frequency` are supported
+  in this mode. Those options apply
   only when OpenVMM loads an external firmware image and are rejected with
   `--igvm`. Explicit non-VTL2 IGVM personalities do not accept `--uefi`.
 

@@ -1589,6 +1589,8 @@ pub struct IgvmCli {
 #[derive(Clone, Debug, Default, vmm_cli::KeyValueArgs)]
 pub struct UefiCli {
     pub firmware: Option<PathBuf>,
+    pub tsc_frequency: Option<u64>,
+    pub apic_frequency: Option<u32>,
     #[kv(flag)]
     pub debug: bool,
     #[kv(flag)]
@@ -6088,6 +6090,22 @@ mod tests {
         ])
         .unwrap();
         assert!(options.effective_uefi().is_err());
+    }
+
+    #[test]
+    fn test_uefi_timer_clock_inputs() {
+        let options = Options::try_parse_from([
+            "openvmm",
+            "--uefi",
+            "tsc_frequency=2400000000,apic_frequency=100000000",
+        ])
+        .unwrap();
+        let uefi = options.effective_uefi().unwrap().unwrap();
+        assert_eq!(uefi.tsc_frequency, Some(2_400_000_000));
+        assert_eq!(uefi.apic_frequency, Some(100_000_000));
+        for value in ["tsc_frequency=no", "apic_frequency=4294967296"] {
+            assert!(Options::try_parse_from(["openvmm", "--uefi", value]).is_err());
+        }
     }
 
     #[test]

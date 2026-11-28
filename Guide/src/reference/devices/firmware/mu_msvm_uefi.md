@@ -40,6 +40,22 @@ Firmware published before this record was introduced remains usable. OpenVMM
 logs a warning when the dedicated FFS file is absent and continues loading the
 image.
 
+## Unenlightened X64 timer inputs
+
+For unenlightened X64 bring-up, a legacy-C image with interface 2.1 and the
+loader timer capability accepts clock frequencies at load time:
+
+```bash
+openvmm --hypervisor strudel --no-hv --no-vmbus \
+  --uefi firmware=path/to/MSVM.fd,tsc_frequency=1000000000,apic_frequency=100000000
+```
+
+These example frequencies match Strudel's TSC and undivided local APIC timer.
+Use frequencies matching your platform; they are not discovered or calibrated.
+OpenVMM validates both inputs and the firmware capability before loading.
+The same firmware image can accept different frequencies on subsequent loads.
+Hyper-V launches omit this record and retain their normal timer profile.
+
 ## Acquiring a copy of `mu_msvm`
 
 The `cargo xflowey restore-packages` script will automatically pull down a

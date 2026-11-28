@@ -177,6 +177,10 @@ pub enum LoadMode {
         /// Whether the guest firmware should enable hibernation (S4) support.
         hibernation_enabled: bool,
         force_firmware_version: bool,
+        /// Unenlightened X64 TSC frequency in Hz.
+        tsc_frequency: Option<u64>,
+        /// Undivided local APIC timer frequency in Hz; supplied with TSC frequency.
+        apic_frequency: Option<u32>,
     },
     Pcat {
         firmware: RomFileLocation,

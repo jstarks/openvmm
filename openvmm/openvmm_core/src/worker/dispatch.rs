@@ -3513,6 +3513,8 @@ impl LoadedVmInner {
                 enable_hv,
                 hibernation_enabled,
                 force_firmware_version,
+                tsc_frequency,
+                apic_frequency,
             } => {
                 let acpi_tables = [
                     // MADT
@@ -3556,6 +3558,8 @@ impl LoadedVmInner {
                     hibernation: hibernation_enabled,
                     disable_sha1_pcr: tpm_version.is_some_and(|v| v >= TpmVersion::V185),
                     force_firmware_version,
+                    tsc_frequency,
+                    apic_frequency,
                 };
                 let regs =
                     super::vm_loaders::uefi::load_uefi(&super::vm_loaders::uefi::LoadUefiParams {

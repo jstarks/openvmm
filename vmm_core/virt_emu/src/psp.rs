@@ -59,6 +59,7 @@ struct SnpGuest {
     asid: Option<u16>,
     digest: [u8; 48],
     has_vmsa: bool,
+    gosvw: [u8; 16],
 }
 
 #[derive(inspect::Inspect, Default)]
@@ -244,6 +245,7 @@ impl Mailbox {
                         asid: None,
                         digest: [0; 48],
                         has_vmsa: false,
+                        gosvw: [0; 16],
                     },
                 );
             }
@@ -289,6 +291,7 @@ impl Mailbox {
                     return Err(INVALID_CONFIG);
                 }
                 guest.state = GuestState::Launching;
+                guest.gosvw.copy_from_slice(&bytes[32..48]);
             }
             0xa1 => {
                 let guest = self.guests.get_mut(&context).ok_or(INVALID_GUEST)?;
@@ -296,7 +299,7 @@ impl Mailbox {
                     return Err(INVALID_GUEST_STATE);
                 }
                 let page_type = (bytes[8] >> 1) & 7;
-                if !matches!(page_type, 1..=4)
+                if !matches!(page_type, 1..=6)
                     || word(8) != u64::from(page_type) << 1
                     || word(24) != 0
                 {
@@ -329,6 +332,26 @@ impl Mailbox {
                     info[48..96].copy_from_slice(&Sha384::digest(page));
                 } else if page_type == 3 {
                     ram.write_at(spa, &[0; 4096]).map_err(|_| INVALID_ADDRESS)?;
+                } else if page_type == 5 {
+                    let mut page = [0; 4096];
+                    page[..4].copy_from_slice(&3u32.to_le_bytes());
+                    page[8..12]
+                        .copy_from_slice(&x86_system::arch::profile::cpuid(1, 0)[0].to_le_bytes());
+                    page[0x10..0x20].copy_from_slice(&guest.gosvw);
+                    // This profile does not provide authenticated guest messages.
+                    ram.write_at(spa, &page).map_err(|_| INVALID_ADDRESS)?;
+                } else if page_type == 6 {
+                    let mut page = [0; 4096];
+                    ram.read_at(spa, &mut page).map_err(|_| INVALID_ADDRESS)?;
+                    let count = u32::from_le_bytes(page[0..4].try_into().unwrap()) as usize;
+                    if count > 64
+                        || page[4..16] != [0; 12]
+                        || page[16..16 + count * 48]
+                            .chunks_exact(48)
+                            .any(|record| record[40..48] != [0; 8])
+                    {
+                        return Err(INVALID_CONFIG);
+                    }
                 }
                 let raw = (raw & !RMP_IMMUTABLE)
                     | RMP_VALIDATED
@@ -597,9 +620,36 @@ mod tests {
         assert_eq!(mailbox.command(0x93, &ram), 0);
         assert_eq!(mailbox.command(0xa2, &ram), INVALID_GUEST_STATE);
         ram.write_plain(0x1008, &(1u64 << 17)).unwrap();
+        ram.write_at(0x1020, &[0x5a; 16]).unwrap();
         assert_eq!(mailbox.command(0xa0, &ram), 0);
         ram.write_plain(0x1008, &1u64).unwrap();
         assert_eq!(mailbox.command(0x91, &ram), 0);
+
+        let (secret_record, _) = read_rmp(rmp, &ram, 0x4000).unwrap();
+        ram.write_plain(secret_record, &(5 | (1u64 << 51) | 0x8000))
+            .unwrap();
+        ram.write_plain(0x1008, &10u64).unwrap();
+        ram.write_plain(0x1010, &0x4000u64).unwrap();
+        assert_eq!(mailbox.command(0xa1, &ram), 0);
+        assert_eq!(ram.read_plain::<u32>(0x4000).unwrap(), 3);
+        assert_eq!(ram.read_plain::<[u8; 16]>(0x4010).unwrap(), [0x5a; 16]);
+
+        let (cpuid_record, _) = read_rmp(rmp, &ram, 0x5000).unwrap();
+        let pre_guest = 5 | (1u64 << 51) | 0x9000;
+        ram.write_plain(cpuid_record, &pre_guest).unwrap();
+        ram.write_plain(0x1008, &12u64).unwrap();
+        ram.write_plain(0x1010, &0x5000u64).unwrap();
+        ram.write_plain(0x5000, &65u32).unwrap();
+        assert_eq!(mailbox.command(0xa1, &ram), INVALID_CONFIG);
+        assert_eq!(ram.read_plain::<u64>(cpuid_record).unwrap(), pre_guest);
+        ram.write_plain(0x5000, &1u32).unwrap();
+        assert_eq!(mailbox.command(0xa1, &ram), 0);
+        assert_eq!(ram.read_plain::<u32>(0x5000).unwrap(), 1);
+        assert_eq!(
+            ram.read_plain::<u64>(cpuid_record).unwrap(),
+            (pre_guest & !RMP_IMMUTABLE) | RMP_VALIDATED
+        );
+
         let (record, _) = read_rmp(rmp, &ram, 0x3000).unwrap();
         ram.write_plain(record, &(5 | (1u64 << 51) | 0xffff_ffff_f000))
             .unwrap();

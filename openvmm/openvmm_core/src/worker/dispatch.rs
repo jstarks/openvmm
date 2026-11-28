@@ -1743,6 +1743,15 @@ impl InitializedVm {
         let halt_vps = Arc::new(halt_vps);
 
         resolver.add_resolver(vmm_core::platform_resolvers::HaltResolver(halt_vps.clone()));
+        if cfg
+            .pcie_devices
+            .iter()
+            .any(|device| device.resource.id() == pci_resources::STRUDEL_PSP_RESOURCE_ID)
+        {
+            resolver.add_resolver(vmm_core::platform_resolvers::PspHostMemoryResolver(
+                gm.clone(),
+            ));
+        }
         #[cfg(guest_arch = "x86_64")]
         let ioapic_routing = {
             let conn = ioapic_iommu_wiring::IoApicRoutingConnection::new(

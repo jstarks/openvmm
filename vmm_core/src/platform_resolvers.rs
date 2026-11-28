@@ -12,6 +12,18 @@ use vm_resource::PlatformResource;
 use vm_resource::ResolveResource;
 use vmm_core_defs::HaltReason;
 
+/// Supplies system physical memory to the configured PSP firmware resource.
+pub struct PspHostMemoryResolver(pub guestmem::GuestMemory);
+
+impl ResolveResource<pci_resources::PspHostMemoryKind, PlatformResource> for PspHostMemoryResolver {
+    type Output = pci_resources::PspHostMemory;
+    type Error = Infallible;
+
+    fn resolve(&self, _: PlatformResource, _: ()) -> Result<Self::Output, Self::Error> {
+        Ok(pci_resources::PspHostMemory(self.0.clone()))
+    }
+}
+
 /// Platform power request resolver over [`Halt`].
 pub struct HaltResolver(pub Arc<Halt>);
 

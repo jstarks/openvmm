@@ -22,6 +22,7 @@ name = "fast_path"
 required-features = ["perf"]
 
 [dependencies]
+async-trait.workspace = true
 guestmem.workspace = true
 memory_range.workspace = true
 virt.workspace = true

@@ -16,6 +16,23 @@ use vm_resource::CanResolveTo;
 use vm_resource::kind::PciDeviceHandleKind;
 use vmcore::vm_task::VmTaskDriverSource;
 
+/// Resolves L1 system-physical memory for the Strudel PSP firmware mailbox.
+pub enum PspHostMemoryKind {}
+
+impl vm_resource::ResourceKind for PspHostMemoryKind {
+    const NAME: &'static str = "psp_host_memory";
+}
+
+/// PSP command buffers use system physical addresses, not PCI DMA IOVAs.
+pub struct PspHostMemory(pub guestmem::GuestMemory);
+
+impl CanResolveTo<PspHostMemory> for PspHostMemoryKind {
+    type Input<'a> = ();
+}
+
+/// PCI resource ID for the explicitly configured Strudel PSP endpoint.
+pub const STRUDEL_PSP_RESOURCE_ID: &str = "strudel_psp";
+
 impl CanResolveTo<ResolvedPciDevice> for PciDeviceHandleKind {
     type Input<'a> = ResolvePciDeviceHandleParams<'a>;
 }

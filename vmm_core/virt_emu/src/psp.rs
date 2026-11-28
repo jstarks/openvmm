@@ -14,9 +14,11 @@ use pci_core::capabilities::msix::MsixEmulator;
 use pci_core::cfg_space_emu::{BarMemoryKind, ConfigSpaceType0Emulator, DeviceBars};
 use pci_core::spec::hwid::{ClassCode, HardwareIds, ProgrammingInterface, Subclass};
 use pci_resources::{ResolvePciDeviceHandleParams, ResolvedPciDevice};
-use std::convert::Infallible;
 use vm_resource::kind::PciDeviceHandleKind;
-use vm_resource::{ResolveResource, ResourceId, declare_static_resolver};
+use vm_resource::{
+    AsyncResolveResource, IntoResource, PlatformResource, ResolveError, ResourceId, ResourceResolver,
+    declare_static_async_resolver,
+};
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
 use vmcore::save_restore::{RestoreError, SaveError, SaveRestore, SavedStateNotSupported};
@@ -205,23 +207,28 @@ impl SaveRestore for Psp {
 pub struct PspHandle;
 
 impl ResourceId<PciDeviceHandleKind> for PspHandle {
-    const ID: &'static str = "strudel_psp";
+    const ID: &'static str = pci_resources::STRUDEL_PSP_RESOURCE_ID;
 }
 
 /// Resolves the prototype PSP endpoint.
 pub struct PspResolver;
 
-declare_static_resolver!(PspResolver, (PciDeviceHandleKind, PspHandle));
+declare_static_async_resolver!(PspResolver, (PciDeviceHandleKind, PspHandle));
 
-impl ResolveResource<PciDeviceHandleKind, PspHandle> for PspResolver {
+#[async_trait::async_trait]
+impl AsyncResolveResource<PciDeviceHandleKind, PspHandle> for PspResolver {
     type Output = ResolvedPciDevice;
-    type Error = Infallible;
+    type Error = ResolveError;
 
-    fn resolve(
+    async fn resolve(
         &self,
+        resolver: &ResourceResolver,
         _resource: PspHandle,
         input: ResolvePciDeviceHandleParams<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        let pci_resources::PspHostMemory(ram) = resolver
+            .resolve::<pci_resources::PspHostMemoryKind, _>(PlatformResource.into_resource(), ())
+            .await?;
         let (msix, capability) = MsixEmulator::new(4, 1, input.dma_target.msi_target());
         let interrupt = msix.interrupt(0).expect("one MSI-X vector");
         let regs = input.register_mmio.new_io_region("psp", BAR_SIZE);
@@ -248,7 +255,7 @@ impl ResolveResource<PciDeviceHandleKind, PspHandle> for PspResolver {
             mailbox: Mailbox::default(),
             msix,
             interrupt,
-            ram: input.dma_target.guest_memory().clone(),
+            ram,
         }
         .into())
     }

@@ -191,8 +191,10 @@ impl Control {
 
     fn request_apic_msi(&self, request: virt::irqcon::MsiRequest) {
         let (address, data) = request.as_x86();
+        let destination_high = (request.address >> 32) as u32;
         if !self.has_apic
-            || request.address >> 20 != 0xfee
+            || request.address as u32 >> 20 != 0xfee
+            || destination_high & 0xff != 0
             || data.delivery_mode() > 1
             || (data.delivery_mode() == 1 && self.vps.len() != 1)
         {
@@ -204,7 +206,7 @@ impl Control {
                 .routing
                 .post_msi(
                     &vp.remote,
-                    address.virt_destination().into(),
+                    destination_high | u32::from(address.virt_destination()),
                     address.destination_mode_logical(),
                     data.vector(),
                     data.trigger_mode_level(),

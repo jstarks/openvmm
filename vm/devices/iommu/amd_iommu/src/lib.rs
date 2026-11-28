@@ -738,9 +738,8 @@ impl IommuSharedState {
 
         let dte = self.lookup_dte_inner(state, device_id)?;
 
-        // Per AMD IOMMU spec §2.2.2 Table 8: when V=0, interrupt
-        // requests are passed upstream without remapping.
-        if !dte.dw0.v() {
+        // Interrupt remapping is independent of DMA translation (Table 9).
+        if !dte.dw2.iv() {
             return Ok((address, data));
         }
 
@@ -756,29 +755,15 @@ impl IommuSharedState {
 
         match dte.dw2.int_ctl_mode() {
             IntCtl::PASS_THROUGH => Ok((address, data)),
-            IntCtl::ABORT => {
-                // Strictly per spec, IntCtl=ABORT should target-abort all
-                // interrupts. However, during device initialization the
-                // Linux driver sets IV=1 (via init_device_table) with
-                // IntCtl=00 before the IRT is configured. We pass through
-                // interrupts when IV=0 to avoid dropping MSIs during this
-                // window.
-                if !dte.dw2.iv() {
-                    return Ok((address, data));
-                }
-                Err(IommuFault::IllegalDevTableEntry {
-                    device_id,
-                    address,
-                    is_interrupt: true,
-                    is_write: false,
-                })
-            }
             IntCtl::REMAP => {
                 let ri = self.lookup_irte_inner(state, device_id, &dte, data)?;
 
-                let new_address: u64 =
-                    MSI_ADDRESS_PREFIX | ((ri.destination as u64) << 12) | ((ri.dm as u64) << 2);
-                let new_data: u32 = (ri.vector as u32) | ((ri.int_type as u32) << 8);
+                let destination = u64::from(ri.destination);
+                let new_address = MSI_ADDRESS_PREFIX
+                    | ((destination & 0xff) << 12)
+                    | ((destination & !0xff) << 32)
+                    | (u64::from(ri.dm) << 2);
+                let new_data = (data & 0xc000) | u32::from(ri.vector) | (u32::from(ri.int_type) << 8);
 
                 tracing::trace!(
                     device_id,
@@ -4317,6 +4302,26 @@ mod tests {
     }
 
     #[test]
+    fn test_remap_msi_with_independent_interrupt_valid_bit() {
+        let mut dev = create_test_device_for_translation();
+        let devtab_gpa = 0x1_0000;
+        setup_iommu_with_devtab(&mut dev, devtab_gpa, 256);
+        let irt_gpa = 0xa_0000;
+        let irte = Irte::new().with_remap_en(true).with_vector(0x30);
+        write_irte(&dev, irt_gpa, 2, &irte);
+
+        let mut dte = make_dte_with_interrupt_remap(irt_gpa, 4, IntCtl::REMAP.0);
+        dte.dw0.set_v(false);
+        write_dte(&dev, devtab_gpa, 0xa0, &dte);
+        assert_eq!(dev.remap_msi(0xa0, 0xfee0_0000, 2).unwrap(), (0xfee0_0000, 0x30));
+
+        dte.dw0.set_v(true);
+        dte.dw2.set_iv(false);
+        write_dte(&dev, devtab_gpa, 0xa0, &dte);
+        assert_eq!(dev.remap_msi(0xa0, 0xfee0_0000, 2).unwrap(), (0xfee0_0000, 2));
+    }
+
+    #[test]
     fn test_remap_msi_logical_destination() {
         let mut dev = create_test_device_for_translation();
         let devtab_gpa = 0x1_0000;
@@ -4530,9 +4535,6 @@ mod tests {
         let dte = make_dte_with_interrupt_remap(irt_gpa, 4, IntCtl::REMAP.0);
         write_dte(&dev, devtab_gpa, 0x10, &dte);
 
-        // Use the IRTE walker directly so we observe the full 32-bit
-        // destination, independent of how the legacy MSI-address encoder
-        // packs the result.
         let ri = dev.lookup_irte(0x10, &dte, irte_index).unwrap();
         assert_eq!(
             ri.destination, 0x0A12_3456,
@@ -4540,6 +4542,10 @@ mod tests {
         );
         assert_eq!(ri.vector, 0x42);
         assert!(!ri.dm, "physical destination mode");
+        assert_eq!(
+            dev.remap_msi(0x10, 0xfee0_0000, irte_index | 0xc000).unwrap(),
+            (0x0a12_3400_fee5_6000, 0xc042),
+        );
     }
 
     /// Verify that `ADVERTISED_EXT_FEAT` advertises `XTSup` (bit 2), `IASup`

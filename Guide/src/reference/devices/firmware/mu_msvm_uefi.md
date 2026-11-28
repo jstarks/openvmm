@@ -42,7 +42,7 @@ image.
 
 ## Unenlightened X64 timer inputs
 
-For unenlightened X64 bring-up, an image with interface major 2, minor 1 or newer
+For unenlightened X64 firmware, an image with interface major 2, minor 1 or newer
 accepts clock frequencies supplied by the hypervisor
 backend at load time:
 

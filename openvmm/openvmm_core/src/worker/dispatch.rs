@@ -1694,7 +1694,10 @@ impl InitializedVm {
         let halt_vps = Arc::new(halt_vps);
 
         resolver.add_resolver(vmm_core::platform_resolvers::HaltResolver(halt_vps.clone()));
-        if cfg
+        let snp_bootstrap = cfg.pcie_devices.iter().any(|device| {
+            device.resource.id() == pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID
+        });
+        if snp_bootstrap || cfg
             .pcie_devices
             .iter()
             .any(|device| device.resource.id() == pci_resources::STRUDEL_PSP_RESOURCE_ID)
@@ -2615,6 +2618,7 @@ impl InitializedVm {
                 &chipset_builder,
                 partition.as_ref(),
                 &gm,
+                snp_bootstrap,
             )?
         };
 

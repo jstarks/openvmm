@@ -1059,8 +1059,6 @@ impl PetriVmConfigSetupCore<'_> {
                     enable_hv: !self.no_hv,
                     hibernation_enabled: self.hibernation_enabled,
                     force_firmware_version: false,
-                    tsc_frequency: None,
-                    apic_frequency: None,
                 }
             }
             (

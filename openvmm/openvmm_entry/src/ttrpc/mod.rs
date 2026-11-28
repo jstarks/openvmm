@@ -1105,8 +1105,6 @@ impl VmService {
                         force_dma_bounce: false,
                         hibernation_enabled: true,
                         force_firmware_version: false,
-                        tsc_frequency: None,
-                        apic_frequency: None,
                     },
                     vm_manifest_builder::BaseChipsetType::HypervGen2Uefi,
                     Some(uefi_manifest),

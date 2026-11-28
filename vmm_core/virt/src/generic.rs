@@ -609,6 +609,12 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
 
 /// X86-specific partition methods.
 pub trait X86Partition: Partition {
+    /// Returns guest-visible clock frequencies, or `None` if the backend
+    /// cannot report both clocks. These are not necessarily host frequencies.
+    fn clock_frequencies(&self) -> Option<crate::x86::ClockFrequencies> {
+        None
+    }
+
     /// Gets the IO-APIC routing control for VTL0.
     fn ioapic_routing(&self) -> Arc<dyn IoApicRouting>;
 

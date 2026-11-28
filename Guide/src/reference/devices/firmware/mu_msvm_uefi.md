@@ -43,17 +43,20 @@ image.
 ## Unenlightened X64 timer inputs
 
 For unenlightened X64 bring-up, a legacy-C image with interface 2.1 and the
-loader timer capability accepts clock frequencies at load time:
+loader timer capability accepts clock frequencies supplied by the hypervisor
+backend at load time:
 
 ```bash
 openvmm --hypervisor strudel --no-hv --no-vmbus \
-  --uefi firmware=path/to/MSVM.fd,tsc_frequency=1000000000,apic_frequency=100000000
+  --uefi firmware=path/to/MSVM.fd
 ```
 
-These example frequencies match Strudel's TSC and undivided local APIC timer.
-Use frequencies matching your platform; they are not discovered or calibrated.
-OpenVMM validates both inputs and the firmware capability before loading.
-The same firmware image can accept different frequencies on subsequent loads.
+OpenVMM queries the partition's guest-visible TSC and undivided local APIC
+frequencies through `virt`, then validates them and the firmware capability.
+Strudel reports its 1 GHz TSC and 100 MHz local APIC clock. No manual frequency
+options or host-clock assumptions are needed. Backends that cannot report both
+clocks cannot use this unenlightened firmware profile.
+The same firmware image can accept different backend clocks on subsequent loads.
 Hyper-V launches omit this record and retain their normal timer profile.
 
 ## Acquiring a copy of `mu_msvm`

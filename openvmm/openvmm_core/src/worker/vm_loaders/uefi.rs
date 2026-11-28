@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::partition::HvlitePartition;
 use crate::worker::memory_layout::ChipsetMmioRanges;
 use guestmem::GuestMemory;
 use hvdef::HV_PAGE_SIZE;
@@ -44,6 +45,8 @@ pub enum Error {
     GicV2NotSupported,
     #[error("invalid UEFI timer configuration: {0}")]
     TimerConfiguration(&'static str),
+    #[error("unenlightened X64 UEFI requires backend-reported TSC and local APIC frequencies")]
+    TimerClocksUnavailable,
     #[error(
         "loader-supplied X64 timers require firmware interface 2.1 or newer with X64 timer support"
     )]
@@ -81,29 +84,21 @@ pub struct UefiLoadSettings {
     pub disable_sha1_pcr: bool,
     /// Continue loading firmware with malformed or incompatible version information.
     pub force_firmware_version: bool,
-    pub tsc_frequency: Option<u64>,
-    pub apic_frequency: Option<u32>,
 }
 
 fn timer_information(
     hv: bool,
-    tsc_frequency: Option<u64>,
-    apic_frequency: Option<u32>,
+    frequencies: Option<virt::x86::ClockFrequencies>,
 ) -> Result<Option<config::X64TimerInformation>, Error> {
-    let (tsc_frequency, apic_frequency) = match (tsc_frequency, apic_frequency) {
-        (None, None) if hv || cfg!(guest_arch = "aarch64") => return Ok(None),
-        (Some(tsc), Some(apic)) => (tsc, apic),
-        _ => {
-            return Err(Error::TimerConfiguration(
-                "both clock frequencies are required for unenlightened X64",
-            ));
-        }
-    };
-    if hv || !cfg!(guest_arch = "x86_64") {
-        return Err(Error::TimerConfiguration(
-            "clock inputs require unenlightened X64",
-        ));
+    if hv || cfg!(guest_arch = "aarch64") {
+        return Ok(None);
     }
+    let virt::x86::ClockFrequencies {
+        tsc_hz: tsc_frequency,
+        apic_hz,
+    } = frequencies.ok_or(Error::TimerClocksUnavailable)?;
+    let apic_frequency = u32::try_from(apic_hz)
+        .map_err(|_| Error::TimerConfiguration("local APIC frequency must fit in 32 bits"))?;
     if tsc_frequency < 10_000_000
         || !tsc_frequency.is_multiple_of(10_000_000)
         || apic_frequency == 0
@@ -220,6 +215,7 @@ fn check_firmware_version(image: &[u8], force: bool) -> Result<(), Error> {
 /// All inputs needed by [`load_uefi`].
 pub struct LoadUefiParams<'a> {
     pub firmware: &'a std::fs::File,
+    pub partition: &'a dyn HvlitePartition,
     pub gm: &'a GuestMemory,
     pub processor_topology: &'a ProcessorTopology,
     pub mem_layout: &'a MemoryLayout,
@@ -233,6 +229,7 @@ pub struct LoadUefiParams<'a> {
 pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     let LoadUefiParams {
         firmware,
+        partition,
         gm,
         processor_topology,
         mem_layout,
@@ -242,7 +239,18 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         acpi_tables,
     } = *params;
 
-    let timer = timer_information(settings.hv, settings.tsc_frequency, settings.apic_frequency)?;
+    #[cfg(guest_arch = "x86_64")]
+    let frequencies = if settings.hv {
+        None
+    } else {
+        partition.clock_frequencies()
+    };
+    #[cfg(guest_arch = "aarch64")]
+    let frequencies = {
+        let _ = partition;
+        None
+    };
+    let timer = timer_information(settings.hv, frequencies)?;
 
     let mut loaded_image;
     let mut firmware = firmware;
@@ -494,25 +502,44 @@ mod tests {
     use zerocopy::FromBytes;
 
     #[test]
-    fn timer_information_requires_paired_supported_clocks() {
-        assert!(timer_information(true, None, None).unwrap().is_none());
-        for (tsc, apic) in [
-            (Some(1_000_000_000), None),
-            (None, Some(1_000_000_000)),
-            (Some(0), Some(1)),
-            (Some(9_999_999), Some(1)),
-            (Some(10_000_001), Some(1)),
-            (Some(1_000_000_000), Some(0)),
-        ] {
-            assert!(timer_information(false, tsc, apic).is_err());
-        }
-        assert!(timer_information(true, Some(1_000_000_000), Some(1_000_000_000)).is_err());
+    fn timer_information_uses_backend_clocks_only_for_unenlightened_x64() {
+        assert!(timer_information(true, None).unwrap().is_none());
+        let frequencies = virt::x86::ClockFrequencies {
+            tsc_hz: 1_000_000_000,
+            apic_hz: 100_000_000,
+        };
+        assert!(
+            timer_information(true, Some(frequencies))
+                .unwrap()
+                .is_none()
+        );
         if cfg!(guest_arch = "x86_64") {
-            assert!(timer_information(false, None, None).is_err());
+            assert!(matches!(
+                timer_information(false, None),
+                Err(Error::TimerClocksUnavailable)
+            ));
+            for (tsc_hz, apic_hz) in [
+                (0, 1),
+                (9_999_999, 1),
+                (10_000_001, 1),
+                (1_000_000_000, 0),
+                (1_000_000_000, u64::from(u32::MAX) + 1),
+            ] {
+                assert!(matches!(
+                    timer_information(false, Some(virt::x86::ClockFrequencies { tsc_hz, apic_hz })),
+                    Err(Error::TimerConfiguration(_))
+                ));
+            }
             for (tsc, apic) in [(2_400_000_000, 100_000_000), (3_000_000_000, 1_000_000_000)] {
-                let info = timer_information(false, Some(tsc), Some(apic))
-                    .unwrap()
-                    .unwrap();
+                let info = timer_information(
+                    false,
+                    Some(virt::x86::ClockFrequencies {
+                        tsc_hz: tsc,
+                        apic_hz: apic,
+                    }),
+                )
+                .unwrap()
+                .unwrap();
                 let mut blob = config::Blob::new();
                 blob.add(&info);
                 let bytes = blob.complete();
@@ -524,11 +551,16 @@ mod tests {
                 assert_eq!(header.length, 24);
                 let (decoded, _) = config::X64TimerInformation::read_from_prefix(rest).unwrap();
                 assert_eq!(decoded.tsc_frequency, tsc);
-                assert_eq!(decoded.apic_frequency, apic);
+                assert_eq!(u64::from(decoded.apic_frequency), apic);
                 assert_eq!(decoded.reserved, 0);
             }
         } else {
-            assert!(timer_information(false, Some(1_000_000_000), Some(1_000_000_000)).is_err());
+            assert!(timer_information(false, None).unwrap().is_none());
+            assert!(
+                timer_information(false, Some(frequencies))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 

@@ -47,6 +47,15 @@ impl X86InitialRegs {
     }
 }
 
+/// Frequencies of the partition's guest-visible x86 clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockFrequencies {
+    /// Guest TSC ticks per second of guest virtual time, including any scaling.
+    pub tsc_hz: u64,
+    /// Guest local APIC timer ticks per second before applying its divider.
+    pub apic_hz: u64,
+}
+
 /// Partition capabilities, used to determine which state is active on a
 /// partition and what the reset state should be.
 #[derive(Debug, Inspect)]

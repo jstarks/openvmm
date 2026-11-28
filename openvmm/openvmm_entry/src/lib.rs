@@ -1375,8 +1375,6 @@ async fn vm_config_from_command_line(
     } else if let Some(igvm) = &opt.igvm {
         let cli_args::UefiCli {
             firmware,
-            tsc_frequency,
-            apic_frequency,
             debug: _,
             enable_memory_protections: _,
             force_dma_bounce: _,
@@ -1386,11 +1384,6 @@ async fn vm_config_from_command_line(
             diagnostics: _,
             default_boot_always_attempt: _,
         } = uefi_options;
-
-        anyhow::ensure!(
-            tsc_frequency.is_none() && apic_frequency.is_none(),
-            "--uefi timer frequencies are not supported with --igvm"
-        );
 
         anyhow::ensure!(
             firmware.is_none(),
@@ -1457,8 +1450,6 @@ async fn vm_config_from_command_line(
 
         let cli_args::UefiCli {
             firmware,
-            tsc_frequency,
-            apic_frequency,
             debug,
             enable_memory_protections,
             force_dma_bounce,
@@ -1509,8 +1500,6 @@ async fn vm_config_from_command_line(
             enable_hv: !opt.no_hv,
             hibernation_enabled: opt.hibernation,
             force_firmware_version: *force_firmware_version,
-            tsc_frequency: *tsc_frequency,
-            apic_frequency: *apic_frequency,
         };
     } else {
         // Linux Direct

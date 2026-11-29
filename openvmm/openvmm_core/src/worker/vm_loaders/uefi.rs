@@ -339,7 +339,11 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     .add(&flags);
 
     if let Some(timer) = timer {
-        cfg.add(&timer);
+        cfg.add(&config::PlatformInformation {
+            hv_enabled: u32::from(settings.hv),
+            reserved: 0,
+        })
+        .add(&timer);
     }
 
     // Emit the SMBIOS configuration: the system UUID (as the VM's `BiosGuid`)
@@ -533,9 +537,22 @@ mod tests {
                 .unwrap()
                 .unwrap();
                 let mut blob = config::Blob::new();
+                blob.add(&config::PlatformInformation {
+                    hv_enabled: 0,
+                    reserved: 0,
+                });
                 blob.add(&info);
                 let bytes = blob.complete();
                 let (header, rest) = config::Header::read_from_prefix(&bytes[16..]).unwrap();
+                assert_eq!(
+                    header.structure_type,
+                    config::BlobStructureType::PlatformInformation as u32
+                );
+                assert_eq!(header.length, 16);
+                let (platform, rest) = config::PlatformInformation::read_from_prefix(rest).unwrap();
+                assert_eq!(platform.hv_enabled, 0);
+                assert_eq!(platform.reserved, 0);
+                let (header, rest) = config::Header::read_from_prefix(rest).unwrap();
                 assert_eq!(
                     header.structure_type,
                     config::BlobStructureType::X64TimerInformation as u32

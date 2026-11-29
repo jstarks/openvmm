@@ -140,7 +140,6 @@ blobtypes! {
     VpciInstanceFilter,
     Gic,
     X64TimerInformation,
-    PlatformInformation,
 }
 
 /// Config structure types.
@@ -197,7 +196,6 @@ pub enum BlobStructureType {
     Iort = 0x27,
     PcieBarApertures = 0x28,
     X64TimerInformation = 0x29,
-    PlatformInformation = 0x2A,
 }
 
 //
@@ -219,14 +217,6 @@ pub enum BlobStructureType {
 pub struct Header {
     pub structure_type: u32,
     pub length: u32,
-}
-
-/// Ordinary X64 platform selection; absence preserves legacy Hyper-V behavior.
-#[repr(C)]
-#[derive(IntoBytes, Immutable, KnownLayout, FromBytes)]
-pub struct PlatformInformation {
-    pub hv_enabled: u32,
-    pub reserved: u32,
 }
 
 //
@@ -349,8 +339,9 @@ pub struct Flags {
     pub pci_resources_pre_assigned: bool,
     pub force_dma_bounce_enabled: bool,
     pub ipmi_enabled: bool,
+    pub hv_disabled: bool,
 
-    #[bits(30)]
+    #[bits(29)]
     _reserved: u64,
 }
 

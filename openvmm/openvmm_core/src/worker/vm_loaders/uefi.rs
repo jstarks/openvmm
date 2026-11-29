@@ -307,6 +307,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         .with_vmbus_disabled(!settings.vmbus)
         .with_pci_resources_pre_assigned(true)
         .with_force_dma_bounce_enabled(settings.force_dma_bounce)
+        .with_hv_disabled(cfg!(guest_arch = "x86_64") && !settings.hv)
         .with_disable_sha1_pcr(settings.disable_sha1_pcr);
 
     let mut cfg = config::Blob::new();
@@ -339,11 +340,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     .add(&flags);
 
     if let Some(timer) = timer {
-        cfg.add(&config::PlatformInformation {
-            hv_enabled: u32::from(settings.hv),
-            reserved: 0,
-        })
-        .add(&timer);
+        cfg.add(&timer);
     }
 
     // Emit the SMBIOS configuration: the system UUID (as the VM's `BiosGuid`)
@@ -537,21 +534,18 @@ mod tests {
                 .unwrap()
                 .unwrap();
                 let mut blob = config::Blob::new();
-                blob.add(&config::PlatformInformation {
-                    hv_enabled: 0,
-                    reserved: 0,
-                });
+                blob.add(&config::Flags::new().with_hv_disabled(true));
                 blob.add(&info);
                 let bytes = blob.complete();
                 let (header, rest) = config::Header::read_from_prefix(&bytes[16..]).unwrap();
                 assert_eq!(
                     header.structure_type,
-                    config::BlobStructureType::PlatformInformation as u32
+                    config::BlobStructureType::Flags as u32
                 );
                 assert_eq!(header.length, 16);
-                let (platform, rest) = config::PlatformInformation::read_from_prefix(rest).unwrap();
-                assert_eq!(platform.hv_enabled, 0);
-                assert_eq!(platform.reserved, 0);
+                let (flags, rest) = config::Flags::read_from_prefix(rest).unwrap();
+                assert!(flags.hv_disabled());
+                assert_eq!(flags.as_bytes(), &(1u64 << 34).to_le_bytes());
                 let (header, rest) = config::Header::read_from_prefix(rest).unwrap();
                 assert_eq!(
                     header.structure_type,

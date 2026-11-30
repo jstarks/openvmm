@@ -23,17 +23,17 @@ required-features = ["perf"]
 
 [dependencies]
 async-trait.workspace = true
-sha2.workspace = true
 guestmem.workspace = true
 memory_range.workspace = true
 virt.workspace = true
 x86_system.workspace = true
 strudel.workspace = true
+strudel-snp-firmware.workspace = true
+psp.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 pci_core.workspace = true
 pci_resources.workspace = true
-device_emulators.workspace = true
 chipset_device.workspace = true
 mesh.workspace = true
 vm_resource.workspace = true

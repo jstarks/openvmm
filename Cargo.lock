@@ -7396,6 +7396,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "psp"
+version = "0.0.0"
+dependencies = [
+ "chipset_device",
+ "device_emulators",
+ "inspect",
+ "pci_core",
+ "pci_resources",
+ "vmcore",
+]
+
+[[package]]
 name = "ptr_meta"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8661,6 +8673,14 @@ dependencies = [
  "iced-x86",
  "libc",
  "windows-sys 0.61.0",
+]
+
+[[package]]
+name = "strudel-snp-firmware"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.11.0",
+ "strudel-core",
 ]
 
 [[package]]
@@ -10334,7 +10354,6 @@ dependencies = [
  "chipset_device",
  "chipset_device_resources",
  "chipset_resources",
- "device_emulators",
  "futures",
  "guestmem",
  "hvdef",
@@ -10348,17 +10367,18 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "pci_resources",
+ "psp",
  "serde_json",
  "serial_16550",
  "serial_16550_resources",
  "serial_core",
- "sha2 0.11.0",
  "smallvec",
  "sparse_mmap",
  "state_unit",
  "strudel",
  "strudel-core",
  "strudel-decode",
+ "strudel-snp-firmware",
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",

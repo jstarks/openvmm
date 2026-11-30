@@ -307,7 +307,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         .with_vmbus_disabled(!settings.vmbus)
         .with_pci_resources_pre_assigned(true)
         .with_force_dma_bounce_enabled(settings.force_dma_bounce)
-        .with_hv_disabled(cfg!(guest_arch = "x86_64") && !settings.hv)
+        .with_hv_disabled(!settings.hv)
         .with_disable_sha1_pcr(settings.disable_sha1_pcr);
 
     let mut cfg = config::Blob::new();

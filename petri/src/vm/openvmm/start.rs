@@ -35,6 +35,7 @@ impl PetriVmConfigOpenVmm {
             arch,
             host_log_levels,
             mut config,
+            hypervisor,
             skip_save_restore,
 
             mesh,
@@ -173,7 +174,7 @@ impl PetriVmConfigOpenVmm {
             );
         }
 
-        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory)
+        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory, hypervisor)
             .await
             .context("failed to launch vm worker")?;
 

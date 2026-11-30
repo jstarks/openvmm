@@ -10,6 +10,8 @@ rust-version.workspace = true
 [dependencies]
 petri.workspace = true
 petri_artifacts_common.workspace = true
+hypervisor_resources.workspace = true
+vm_resource.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 crossterm = { workspace = true, features = ["windows"] }
@@ -22,6 +24,10 @@ tempfile.workspace = true
 toml_edit = { workspace = true, features = ["serde"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+ctrlc.workspace = true
+powershell_builder.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true

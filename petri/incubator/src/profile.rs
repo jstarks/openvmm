@@ -72,8 +72,11 @@ impl IncubatorBackend {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct OpenvmmConfig {
-    /// Guest architecture (must match the native host).
+    /// Guest architecture (must match the host unless Strudel is selected).
     pub arch: Arch,
+    /// Software execution is explicit; omission retains native backend probing.
+    #[serde(default)]
+    pub hypervisor: OpenvmmHypervisor,
     /// Native host OpenVMM executable, independent of the guest test build.
     pub binary: std::path::PathBuf,
     /// Outer VM memory size.
@@ -86,6 +89,26 @@ pub struct OpenvmmConfig {
     /// Expose nested virtualization. Required for mshv boot.
     #[serde(default)]
     pub nested_virt: bool,
+}
+
+/// OpenVMM execution backend, independent of the guest boot environment.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OpenvmmHypervisor {
+    /// Use the available native host hypervisor.
+    #[default]
+    Native,
+    /// Emulate an x86-64 CPU with Strudel.
+    Strudel,
+}
+
+impl OpenvmmConfig {
+    pub(crate) fn supports_host(&self, host: Arch) -> bool {
+        match self.hypervisor {
+            OpenvmmHypervisor::Native => self.arch == host,
+            OpenvmmHypervisor::Strudel => self.arch == Arch::X86_64,
+        }
+    }
 }
 
 /// Guest architecture emulated by an incubator backend.
@@ -246,9 +269,15 @@ impl IncubatorProfile {
                 );
             }
             IncubatorBackend::Openvmm(config) => {
+                if config.hypervisor == OpenvmmHypervisor::Strudel {
+                    anyhow::ensure!(
+                        config.arch == Arch::X86_64 && config.processors == 1,
+                        "Strudel Incubator currently supports one x86-64 VP"
+                    );
+                }
                 anyhow::ensure!(
-                    config.arch == Arch::X86_64,
-                    "OpenVMM Incubator currently supports only x86-64 guests"
+                    config.arch != Arch::Aarch64 || !config.nested_virt,
+                    "OpenVMM ARM64 Incubator does not support nested virtualization"
                 );
                 anyhow::ensure!(
                     config.processors > 0,
@@ -311,12 +340,43 @@ mod tests {
     use test_with_tracing::test;
 
     const OPENVMM: &str = include_str!("../profiles/x86_64-openvmm.toml");
+    const OPENVMM_ARM64: &str = include_str!("../profiles/aarch64-openvmm.toml");
     const MSHV: &str = include_str!("../profiles/x86_64-mshv.toml");
     const QEMU: &str = include_str!("../profiles/aarch64-tcg-pcie.toml");
+    const STRUDEL_MSHV: &str = include_str!("../profiles/x86_64-strudel-mshv.toml");
+
+    #[test]
+    fn strudel_is_explicit_and_can_run_x64_guests_on_arm64_hosts() -> anyhow::Result<()> {
+        let native = IncubatorProfile::from_toml(MSHV)?;
+        let IncubatorBackend::Openvmm(native) = native.incubator else {
+            unreachable!()
+        };
+        assert_eq!(native.hypervisor, OpenvmmHypervisor::Native);
+        assert!(!native.supports_host(Arch::Aarch64));
+        let profile = IncubatorProfile::from_toml(STRUDEL_MSHV)?;
+        profile.validate()?;
+        let IncubatorBackend::Openvmm(config) = profile.incubator else {
+            unreachable!()
+        };
+        assert!(config.supports_host(Arch::Aarch64));
+        assert!(config.supports_host(Arch::X86_64));
+        for invalid in [
+            STRUDEL_MSHV.replace("processors = 1", "processors = 2"),
+            STRUDEL_MSHV.replace("x86-64", "aarch64"),
+            STRUDEL_MSHV.replace("hypervisor = \"strudel\"", "hypervisor = \"typo\""),
+        ] {
+            assert!(
+                IncubatorProfile::from_toml(&invalid)
+                    .and_then(|profile| profile.validate())
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn launcher_and_boot_are_separate() -> anyhow::Result<()> {
-        for profile in [OPENVMM, MSHV, QEMU] {
+        for profile in [OPENVMM, OPENVMM_ARM64, MSHV, QEMU] {
             IncubatorProfile::from_toml(profile)?.validate()?;
         }
         let direct = IncubatorProfile::from_toml(OPENVMM)?;
@@ -359,8 +419,14 @@ mod tests {
             MSHV.replace("nested-virt = true", "nested-virt = false"),
             MSHV.replace("x86-64", "aarch64"),
             OPENVMM.replace("processors = 2", "processors = 0"),
+            OPENVMM_ARM64.replace("nested-virt = false", "nested-virt = true"),
+            MSHV.replace("[boot]", "[boot]\nfirmware-vars = 'unsupported.fd'"),
         ] {
-            assert!(IncubatorProfile::from_toml(&invalid)?.validate().is_err());
+            assert!(
+                IncubatorProfile::from_toml(&invalid)
+                    .and_then(|profile| profile.validate())
+                    .is_err()
+            );
         }
         assert!(
             IncubatorProfile::from_toml(

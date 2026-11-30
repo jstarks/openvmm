@@ -906,7 +906,7 @@ async fn build_vps(
         nested_virt: false,
     };
     let proto = if count != 1 {
-        #[cfg(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(feature = "direct-ram", target_os = "linux", guest_is_native))]
         {
             assert!(apic);
             assert!(
@@ -921,7 +921,7 @@ async fn build_vps(
             );
             hv.new_long_mode_smp_fixture(config)
         }
-        #[cfg(not(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "direct-ram", target_os = "linux", guest_is_native)))]
         panic!("long-mode SMP fixture requires Linux x64 direct RAM");
     } else if apic {
         hv.new_partition(config)
@@ -946,7 +946,7 @@ async fn build_vps(
     (partition, binders, memory, keeper)
 }
 
-#[cfg(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "direct-ram", target_os = "linux", guest_is_native))]
 #[async_test]
 async fn native_smp_shootdown_wakes_each_peer_after_a_shared_watch(driver: DefaultDriver) {
     use std::time::{Duration, Instant};
@@ -1930,7 +1930,7 @@ async fn cpu_check_far_return_cpuid_and_flag_stack_use_actual_vp_state(driver: D
         let mut expected = initial;
         expected.rax = 0x00a00f11;
         expected.rbx = 0x10800;
-        expected.rcx = 0x2000;
+        expected.rcx = 0x4400_2000;
         expected.rdx = 0x078bf9ff;
         expected.cs.selector = 16;
         expected.rip = CODE + if iret { 24 } else { 25 };
@@ -2647,8 +2647,9 @@ async fn watch_between_uncounted_runs_revokes_a_warm_writable_binding(driver: De
 #[async_test]
 async fn watched_store_redispatches_even_when_executing_page_is_unchanged(driver: DefaultDriver) {
     let (mut bytes, owned) = fixture();
-    // mov [rdi],rax; inc rax; dec ecx; jnz start
-    let code = [0x48, 0x89, 0x07, 0x48, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xf6];
+    // inc rax; mov [rdi],rax; dec ecx; jnz start
+    // A pure prefix keeps the watched store in a multi-instruction entry.
+    let code = [0x48, 0xff, 0xc0, 0x48, 0x89, 0x07, 0xff, 0xc9, 0x75, 0xf6];
     bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
     let mut cpu = owned.core.cpu;
     cpu.gpr[0] = 0;
@@ -2673,7 +2674,7 @@ async fn watched_store_redispatches_even_when_executing_page_is_unchanged(driver
     assert!(!destination.is_valid());
     assert!(vp.execution_diagnostics().unwrap().code_write_exits > 0);
     assert_eq!(vp.native_diagnostics().unwrap().retired, 128);
-    assert_eq!(memory.read_plain::<u64>(0x16000).unwrap(), 31);
+    assert_eq!(memory.read_plain::<u64>(0x16000).unwrap(), 32);
 }
 
 #[cfg(all(feature = "tlb-stats", target_os = "linux"))]

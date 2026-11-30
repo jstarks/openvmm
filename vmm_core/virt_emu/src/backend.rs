@@ -538,7 +538,7 @@ impl Hypervisor for NativeHypervisor {
                 "native RAM requires RCpc/LSE on ARM64 and LSE2 on Linux ARM64",
             ));
         }
-        let max_vps = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let max_vps = if cfg!(all(target_os = "linux", guest_is_native)) {
             4
         } else {
             1
@@ -568,12 +568,7 @@ impl EmuHypervisor {
         self.partition(config, true, nrips, false, 1)
     }
 
-    #[cfg(all(
-        test,
-        feature = "direct-ram",
-        target_os = "linux",
-        target_arch = "x86_64"
-    ))]
+    #[cfg(all(test, feature = "direct-ram", target_os = "linux", guest_is_native))]
     pub(crate) fn new_long_mode_smp_fixture(
         &mut self,
         config: ProtoPartitionConfig<'_>,

@@ -100,8 +100,12 @@ paths may be placeholders; use CLI artifact overrides to supply local inputs.
 
 ### Run an x64 mshv root through Strudel
 
-This integration is still being validated. The published `mshv-test`
-kernel must include the NT HAL vector-reservation fix before this no-IR
+Validated on native Windows ARM64 with one x64 VP: Pipette connection,
+shared-command execution, an exact 2 MiB output transfer, MSHV child-VP
+dispatch and clean shutdown. Strudel must include SSE2 PINSRW support for
+the x64 Pipette agent.
+
+The root kernel must include the NT HAL vector-reservation fix before this no-IR
 configuration can start the network, vsock and 9p drivers. The current pinned
 kernel lacks that fix; use an appropriate `--kernel` override.
 
@@ -113,7 +117,8 @@ from ARM64 WSL with the Windows cross tools already configured:
 CARGO_INCREMENTAL=0 cargo xflowey incubator \
   --profile petri/incubator/profiles/x86_64-strudel-mshv.toml \
   --target windows-aarch64 --release \
-  --firmware path/to/runtime-timer/MSVM.fd -- \
+  --firmware path/to/runtime-timer/MSVM.fd \
+  --kernel path/to/reserved-vector/bzImage -- \
   --timeout 300 --no-pty -- /bin/sh -ec 'test -c /dev/mshv; uname -a'
 ```
 

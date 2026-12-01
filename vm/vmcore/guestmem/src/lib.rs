@@ -365,22 +365,6 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
         Some(unsafe { self.mapping()?.add(address as usize) })
     }
 
-    /// Prepares a range for read/write cached admission, without copying data
-    /// or retaining a page lock. Fully accessible backings need no preparation.
-    ///
-    /// Called under guestmem RCU after admission fails. Like ordinary fault
-    /// resolution, this must not wait for a grace period containing this reader.
-    /// Success does not admit a pointer: readiness, permissions, translations
-    /// and generations are checked again afterwards.
-    fn prepare_cached_access(
-        &self,
-        address: u64,
-        len: usize,
-    ) -> Result<(), GuestMemoryBackingError> {
-        let _ = (address, len);
-        Ok(())
-    }
-
     /// The bitmaps to check for validity, one bit per page. If a bit is set,
     /// then the page is valid to access via the mapping; if it is clear, then
     /// the page will not be accessed.
@@ -585,7 +569,6 @@ trait DynGuestMemoryAccess: 'static + Send + Sync + Any {
     fn cache_invalidation(&self, gpa: u64) -> Option<Arc<cached::CacheInvalidation>>;
     fn cached_access(&self, gpa: u64, len: usize) -> cached::CachePermissions;
     fn cached_mapping(&self, gpa: u64, len: usize) -> Option<NonNull<u8>>;
-    fn prepare_cached_access(&self, gpa: u64, len: usize) -> Result<(), GuestMemoryBackingError>;
 
     fn subrange(
         &self,
@@ -651,10 +634,6 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for T {
 
     fn cached_mapping(&self, gpa: u64, len: usize) -> Option<NonNull<u8>> {
         self.cached_mapping(gpa, len)
-    }
-
-    fn prepare_cached_access(&self, gpa: u64, len: usize) -> Result<(), GuestMemoryBackingError> {
-        self.prepare_cached_access(gpa, len)
     }
 
     fn subrange(
@@ -775,14 +754,6 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
 
     fn cached_mapping(&self, address: u64, len: usize) -> Option<NonNull<u8>> {
         self.as_ref().cached_mapping(address, len)
-    }
-
-    fn prepare_cached_access(
-        &self,
-        address: u64,
-        len: usize,
-    ) -> Result<(), GuestMemoryBackingError> {
-        self.as_ref().prepare_cached_access(address, len)
     }
 
     #[cfg(feature = "bitmap")]
@@ -1133,11 +1104,6 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
     fn cached_mapping(&self, gpa: u64, len: usize) -> Option<NonNull<u8>> {
         let (region, offset) = self.region(gpa, len as u64).ok()?;
         region.cached_mapping(offset, len)
-    }
-
-    fn prepare_cached_access(&self, gpa: u64, len: usize) -> Result<(), GuestMemoryBackingError> {
-        let (region, offset) = self.region(gpa, len as u64)?;
-        region.prepare_cached_access(offset, len)
     }
 
     fn subrange(
@@ -1805,7 +1771,8 @@ impl GuestMemory {
                 match f(&mut param, mapping) {
                     Ok(t) => return Ok(t),
                     Err(fault) => match fault.kind() {
-                        trycopy::MemoryErrorKind::UnalignedAtomicAccess => {
+                        trycopy::MemoryErrorKind::UnalignedAtomicAccess
+                        | trycopy::MemoryErrorKind::UnsupportedAtomicAccess => {
                             return Err(GuestMemoryBackingError::other(gpa, fault));
                         }
                         trycopy::MemoryErrorKind::AccessViolation => {
@@ -2019,8 +1986,12 @@ impl GuestMemory {
 
     /// Attempts a sequentially-consistent compare exchange of the value at `gpa`.
     ///
+    /// `T` must be 1, 2, 4, 8, or 16 bytes, with an alignment of at least its
+    /// size.
+    ///
     /// Direct accesses to unaligned host addresses are supported where the
     /// platform supports them; otherwise, they return an error.
+    /// On x86_64, direct 16-byte accesses also require CMPXCHG16B support.
     pub fn compare_exchange<T: IntoBytes + FromBytes + Immutable + KnownLayout + Copy>(
         &self,
         gpa: u64,
@@ -2028,7 +1999,7 @@ impl GuestMemory {
         new: T,
     ) -> Result<Result<T, T>, GuestMemoryError> {
         const {
-            assert!(matches!(size_of::<T>(), 1 | 2 | 4 | 8));
+            assert!(matches!(size_of::<T>(), 1 | 2 | 4 | 8 | 16));
             assert!(align_of::<T>() >= size_of::<T>());
         };
         let len = size_of_val(&new);
@@ -2995,6 +2966,79 @@ mod tests {
         let addr = SIZE_1MB as u64;
         let result = gm.read_plain::<u8>(addr);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_compare_exchange_u128() {
+        const OLD: u128 = 0x0123456789abcdef_fedcba9876543210;
+        const NEW: u128 = 0x1122334455667788_99aabbccddeeff00;
+        let gm = GuestMemory::new("test", create_test_mapping());
+        let addr = PAGE_SIZE64 - 16;
+        gm.write_plain(addr - 16, &OLD).unwrap();
+        gm.write_plain(addr, &OLD).unwrap();
+        gm.write_plain(addr + 16, &OLD).unwrap();
+
+        let result = gm.compare_exchange(addr, OLD, NEW);
+        // xtask-fmt allow-target-arch cpu-intrinsic
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            let error = result.unwrap_err();
+            let source = std::error::Error::source(&error)
+                .unwrap()
+                .downcast_ref::<trycopy::MemoryError>()
+                .unwrap();
+            assert_eq!(
+                source.kind(),
+                trycopy::MemoryErrorKind::UnsupportedAtomicAccess
+            );
+            assert_eq!(gm.read_plain::<u128>(addr).unwrap(), OLD);
+            return;
+        }
+        assert_eq!(result.unwrap(), Ok(NEW));
+        for current in [NEW ^ 1, NEW ^ (1 << 64)] {
+            assert_eq!(gm.compare_exchange(addr, current, OLD).unwrap(), Err(NEW));
+            assert_eq!(gm.read_plain::<u128>(addr).unwrap(), NEW);
+        }
+        assert_eq!(gm.read_plain::<u128>(addr - 16).unwrap(), OLD);
+        assert_eq!(gm.read_plain::<u128>(addr + 16).unwrap(), OLD);
+        gm.compare_exchange(SIZE_1MB as u64, OLD, NEW).unwrap_err();
+        gm.compare_exchange(4 * SIZE_1MB as u64, OLD, NEW)
+            .unwrap_err();
+    }
+
+    #[test]
+    fn test_compare_exchange_u128_concurrent() {
+        // test_compare_exchange_u128 covers the unsupported result.
+        // xtask-fmt allow-target-arch cpu-intrinsic
+        #[cfg(target_arch = "x86_64")]
+        if !std::is_x86_feature_detected!("cmpxchg16b") {
+            return;
+        }
+        let gm = GuestMemory::allocate(PAGE_SIZE);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let gm = &gm;
+                scope.spawn(move || {
+                    let mut current = 0u128;
+                    for _ in 0..1000 {
+                        loop {
+                            let new = current + (1 << 64) + 1;
+                            match gm.compare_exchange(0, current, new).unwrap() {
+                                Ok(_) => {
+                                    current = new;
+                                    break;
+                                }
+                                Err(actual) => {
+                                    assert_eq!(actual as u64, (actual >> 64) as u64);
+                                    current = actual;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(gm.read_plain::<u128>(0).unwrap(), (4000 << 64) | 4000);
     }
 
     #[test]

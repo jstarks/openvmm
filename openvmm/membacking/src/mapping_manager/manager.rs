@@ -1927,8 +1927,6 @@ mod tests {
     #[pal_async::async_test]
     async fn cached_reader_faults_unrelated_range_during_retirement(_spawn: impl Spawn) {
         use guestmem::GuestMemory;
-        use guestmem::cached::PageAccess;
-        use guestmem::cached::PagesAccess;
         use guestmem::cached::with_access;
         use std::sync::mpsc;
         use std::time::Duration;
@@ -1952,7 +1950,7 @@ mod tests {
         let reader_mapper = mapper.clone();
         let reader_memory = memory.clone();
         let reader = std::thread::spawn(move || {
-            let mut required = reader_memory.cache_pages_required(&[1]).unwrap();
+            let mut cold = reader_memory.cache_range(4096, 8).unwrap();
             with_access(|scope| {
                 let access = cache.access(scope);
                 assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
@@ -1967,8 +1965,8 @@ mod tests {
                 }
                 // Both actors must service this fault while waiting for the
                 // current reader to stop using the unrelated old mapping.
-                let prepared = required.access(scope).unwrap();
-                assert_eq!(prepared.page(0).unwrap().read_plain::<u64>(0).unwrap(), 0);
+                assert_eq!(cold.access(scope).read_plain::<u64>(0).unwrap(), 0);
+                assert_eq!(cold.access(scope).read_plain::<u64>(0).unwrap(), 0);
                 assert_eq!(reader_memory.read_plain::<u64>(8192).unwrap(), 0);
                 assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
             });
@@ -2083,8 +2081,6 @@ mod tests {
         client.add_mapping(test_mapping(4096, true)).await.unwrap();
         let mapper = client.new_mapper(true).await.unwrap();
         let memory = GuestMemory::new("cached-permissions", mapper.clone());
-        let mut required = memory.cache_pages_required(&[0, 1]).unwrap();
-        with_access(|scope| assert!(required.access(scope).is_err()));
         let ready = mapper.cached_access(0, 8192);
         assert!(ready.read);
         assert!(!ready.write);
@@ -2105,7 +2101,6 @@ mod tests {
         });
         drop(hole);
         drop(cache);
-        drop(required);
         drop(memory);
         drop(mapper);
         drop(client);

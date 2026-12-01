@@ -617,22 +617,26 @@ impl MapperTask {
         // according to `/sys/kernel/mm/transparent_hugepage/shmem_enabled`.
         // The kernel may accept the advice without allocating huge pages;
         // advice failures are logged but do not fail the mapping.
-        #[cfg(target_os = "linux")]
-        if transparent_hugepages {
-            if let Err(e) = self
-                .inner
-                .mapping
-                .madvise_hugepage(range.start() as usize, range.len() as usize)
-            {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    %range,
-                    "failed to mark shared RAM as THP eligible"
-                );
+        cfg_select! {
+            target_os = "linux" => {
+                if transparent_hugepages {
+                    if let Err(e) = self
+                        .inner
+                        .mapping
+                        .madvise_hugepage(range.start() as usize, range.len() as usize)
+                    {
+                        tracing::warn!(
+                            error = &e as &dyn std::error::Error,
+                            %range,
+                            "failed to mark shared RAM as THP eligible"
+                        );
+                    }
+                }
+            }
+            _ => {
+                let _ = transparent_hugepages;
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = transparent_hugepages;
 
         cfg_select! {
             target_os = "linux" => {
@@ -704,18 +708,22 @@ impl MapperTask {
             .mapping
             .set_name(offset, len, "guest-ram-private");
 
-        #[cfg(target_os = "linux")]
-        if transparent_hugepages {
-            if let Err(e) = self.inner.mapping.madvise_hugepage(offset, len) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    %range,
-                    "failed to mark private RAM as THP eligible"
-                );
+        cfg_select! {
+            target_os = "linux" => {
+                if transparent_hugepages {
+                    if let Err(e) = self.inner.mapping.madvise_hugepage(offset, len) {
+                        tracing::warn!(
+                            error = &e as &dyn std::error::Error,
+                            %range,
+                            "failed to mark private RAM as THP eligible"
+                        );
+                    }
+                }
+            }
+            _ => {
+                let _ = transparent_hugepages;
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = transparent_hugepages;
 
         Ok(())
     }
@@ -1070,30 +1078,6 @@ unsafe impl GuestMemoryAccess for VaMapper {
             read: true,
             write: writable,
         }
-    }
-
-    fn prepare_cached_access(
-        &self,
-        address: u64,
-        len: usize,
-    ) -> Result<(), GuestMemoryBackingError> {
-        let end = address
-            .checked_add(len as u64)
-            .filter(|&end| end <= self.inner.mapping.len() as u64)
-            .ok_or_else(|| {
-                GuestMemoryBackingError::new(
-                    GuestMemoryErrorKind::OutOfRange,
-                    address,
-                    UnexpectedPageFault,
-                )
-            })?;
-        block_on(
-            self.inner
-                .request_mapping(self.id, MemoryRange::bounding(address..end), true),
-        )
-        .map_err(|error| {
-            GuestMemoryBackingError::new(GuestMemoryErrorKind::OutOfRange, address, error)
-        })
     }
 
     fn page_fault(

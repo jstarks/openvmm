@@ -534,6 +534,60 @@ async fn three_byte_memory_mov_uses_the_general_two_page_operand_path(driver: De
 }
 
 #[async_test]
+async fn reported_guest_clocks_match_tsc_and_undivided_apic_time(driver: DefaultDriver) {
+    let (mut bytes, owned) = fixture();
+    bytes[0x4100..0x4108].copy_from_slice(&0xfee0_0007u64.to_le_bytes());
+    let mut program = Vec::new();
+    store_apic(&mut program, 0xf0, 0x1ff);
+    store_apic(&mut program, 0x3e0, 3); // Divide by 16.
+    store_apic(&mut program, 0x320, 0x100e0);
+    store_apic(&mut program, 0x380, 1_000_000);
+    let sample = [0x0f, 0x31, 0x8b, 0x9f, 0x90, 0x03, 0, 0];
+    program.extend_from_slice(&sample);
+    let first = CODE + program.len() as u64;
+    program.extend_from_slice(&sample);
+    let second = CODE + program.len() as u64;
+    bytes[CODE as usize..CODE as usize + program.len()].copy_from_slice(&program);
+    let (partition, mut binder, _memory, mut keeper) =
+        build_profile(&driver, &bytes, VmTime::from_100ns(0), true).await;
+    let clocks = partition.caps().clock_frequencies.unwrap();
+    let mut vp = binder.bind().unwrap();
+    let mut initial = long_mode_registers(
+        owned.core.cpu,
+        super::shared_mmu_tests::config(),
+        owned.tables,
+        77,
+    );
+    initial.rdi = DEVICE;
+    vp.access_state(Vtl::Vtl0).set_registers(&initial).unwrap();
+    let stop = StopVpSource::new();
+    let mut devices = Devices::new();
+    devices.apic = true;
+    for (target, now) in [(first, 0), (second, 123_456)] {
+        if now != 0 {
+            keeper
+                .restore(vmcore::vmtime::SavedState::from_vmtime(VmTime::from_100ns(
+                    now,
+                )))
+                .await;
+        }
+        vp.set_execution_checkpoint(Some(target)).unwrap();
+        assert!(matches!(
+            vp.run_vp_counted(stop.checker(), &devices).await,
+            Err(VpHaltReason::PowerOff)
+        ));
+        let regs = vp.access_state(Vtl::Vtl0).registers().unwrap();
+        assert_eq!(
+            (regs.rdx << 32) | regs.rax,
+            now * clocks.tsc_hz / 10_000_000
+        );
+        assert_eq!(regs.rbx, 1_000_000 - now * clocks.apic_hz / 10_000_000 / 16);
+        assert_eq!(regs.rip, target);
+    }
+    assert!(devices.mmio.lock().is_empty());
+}
+
+#[async_test]
 async fn rdtsc_and_existing_pm_timer_use_the_same_stopped_clock(driver: DefaultDriver) {
     use chipset_device::pio::{ControlPortIoIntercept, RegisterPortIoIntercept};
     struct PmPorts(Option<u16>);
@@ -571,8 +625,9 @@ async fn rdtsc_and_existing_pm_timer_use_the_same_stopped_clock(driver: DefaultD
             0x89, 0xc6, 0x0f, 0x31,
         ];
         bytes[CODE as usize..CODE as usize + program.len()].copy_from_slice(&program);
-        let (_, mut binder, _memory, keeper) =
+        let (partition, mut binder, _memory, keeper) =
             build_at_time(&driver, &bytes, VmTime::from_100ns(now)).await;
+        assert!(partition.caps().clock_frequencies.is_none());
         let time = keeper.builder().build(&driver).await.unwrap();
         let pm = chipset::pm::PowerManagementDevice::new(
             Box::new(|action| panic!("unexpected PM action {action:?}")),

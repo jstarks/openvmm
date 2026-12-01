@@ -3,16 +3,34 @@
 
 //! Build the `incubator` binary
 
-use crate::common::CommonTriple;
+use crate::common::{CommonArch, CommonTriple};
 use crate::run_cargo_build::BuildProfile;
 use flowey::node::prelude::*;
 
 #[derive(Serialize, Deserialize)]
-pub struct IncubatorOutput {
-    #[serde(rename = "incubator")]
-    pub bin: PathBuf,
-    #[serde(rename = "incubator.dbg")]
-    pub dbg: Option<PathBuf>,
+#[serde(untagged)]
+pub enum IncubatorOutput {
+    LinuxBin {
+        #[serde(rename = "incubator")]
+        bin: PathBuf,
+        #[serde(rename = "incubator.dbg")]
+        dbg: Option<PathBuf>,
+    },
+    WindowsBin {
+        #[serde(rename = "incubator.exe")]
+        exe: PathBuf,
+        #[serde(rename = "incubator.pdb")]
+        pdb: Option<PathBuf>,
+    },
+}
+
+impl IncubatorOutput {
+    pub fn executable(self) -> PathBuf {
+        match self {
+            Self::LinuxBin { bin, .. } => bin,
+            Self::WindowsBin { exe, .. } => exe,
+        }
+    }
 }
 
 impl Artifact for IncubatorOutput {}
@@ -20,6 +38,7 @@ impl Artifact for IncubatorOutput {}
 flowey_request! {
     pub struct Request {
         pub target: CommonTriple,
+        pub guest_arch: Option<CommonArch>,
         pub profile: BuildProfile,
         pub incubator: WriteVar<IncubatorOutput>,
     }
@@ -37,6 +56,7 @@ impl SimpleFlowNode for Node {
     fn process_request(request: Self::Request, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
         let Request {
             target,
+            guest_arch,
             profile,
             incubator,
         } = request;
@@ -49,7 +69,19 @@ impl SimpleFlowNode for Node {
             features: Default::default(),
             target: target.as_triple(),
             no_split_dbg_info: false,
-            extra_env: None,
+            extra_env: guest_arch.map(|arch| {
+                ReadVar::from_static(
+                    [(
+                        "OPENVMM_GUEST_TARGET".into(),
+                        match arch {
+                            CommonArch::X86_64 => "x86_64",
+                            CommonArch::Aarch64 => "aarch64",
+                        }
+                        .into(),
+                    )]
+                    .into(),
+                )
+            }),
             pre_build_deps: Vec::new(),
             output: v,
         });
@@ -60,7 +92,10 @@ impl SimpleFlowNode for Node {
             move |rt| {
                 let output = match rt.read(output) {
                     crate::run_cargo_build::CargoBuildOutput::ElfBin { bin, dbg } => {
-                        IncubatorOutput { bin, dbg }
+                        IncubatorOutput::LinuxBin { bin, dbg }
+                    }
+                    crate::run_cargo_build::CargoBuildOutput::WindowsBin { exe, pdb } => {
+                        IncubatorOutput::WindowsBin { exe, pdb }
                     }
                     _ => unreachable!(),
                 };

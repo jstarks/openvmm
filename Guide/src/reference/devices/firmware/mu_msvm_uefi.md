@@ -40,6 +40,34 @@ Firmware published before this record was introduced remains usable. OpenVMM
 logs a warning when the dedicated FFS file is absent and continues loading the
 image.
 
+## Unenlightened X64 timer inputs
+
+For unenlightened X64 firmware, an image with interface major 2, minor 1 or newer
+accepts clock frequencies supplied by the hypervisor
+backend at load time:
+
+```bash
+openvmm --hypervisor strudel --no-hv --no-vmbus \
+  --uefi firmware=path/to/MSVM.fd
+```
+
+OpenVMM reads the partition's guest-visible TSC and undivided local APIC
+frequencies from `virt` capabilities, then validates them and the firmware interface.
+Strudel reports its 1 GHz TSC and 100 MHz local APIC clock. No manual frequency
+options or host-clock assumptions are needed. Backends that cannot report both
+clocks cannot use this unenlightened firmware profile.
+The same firmware image can accept different backend clocks on subsequent loads.
+On both architectures, OpenVMM sets `HvDisabled` in the existing configuration
+flags for ordinary unenlightened boots. Only X64 also needs the timer record.
+Firmware resolves policy during startup, not on the first timer read.
+A clear bit or absent flags record preserves legacy platform selection:
+Hyper-V/MSHV on X64, or the existing SEC register argument on AArch64.
+The ARM flag can disable Hyper-V but never overrides a legacy Generic argument
+to enable it. Malformed records fail instead of falling back to a default.
+Hyper-V launches leave the flag clear, omit the timer record, and retain their normal timer profile.
+CVM/IGVM loading is unchanged; AArch64 retains its architectural timer and its
+legacy register handoff for compatibility with older firmware.
+
 ## Acquiring a copy of `mu_msvm`
 
 The `cargo xflowey restore-packages` script will automatically pull down a

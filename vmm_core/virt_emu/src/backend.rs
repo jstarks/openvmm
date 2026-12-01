@@ -543,8 +543,7 @@ impl Hypervisor for NativeHypervisor {
                 "native RAM requires RCpc/LSE on ARM64 and LSE2 on Linux ARM64",
             ));
         }
-        // xtask-fmt allow-target-arch cpu-intrinsic -- Native SMP is validated only on Linux x64.
-        let max_vps = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let max_vps = if cfg!(all(target_os = "linux", guest_is_native)) {
             4
         } else {
             1
@@ -581,13 +580,7 @@ impl EmuHypervisor {
         self.partition(config, true, nrips, false, 1, (false, false))
     }
 
-    #[cfg(all(
-        test,
-        feature = "direct-ram",
-        target_os = "linux",
-        // xtask-fmt allow-target-arch cpu-intrinsic -- Host-native SMP execution fixture.
-        target_arch = "x86_64"
-    ))]
+    #[cfg(all(test, feature = "direct-ram", target_os = "linux", guest_is_native))]
     pub(crate) fn new_long_mode_smp_fixture(
         &mut self,
         config: ProtoPartitionConfig<'_>,
@@ -669,6 +662,10 @@ impl EmuHypervisor {
             },
         )?;
         caps.nested_virt = config.nested_virt;
+        caps.clock_frequencies = architectural_apic.then_some(virt::x86::ClockFrequencies {
+            tsc_hz: x86_system::arch::profile::TSC_HZ,
+            apic_hz: strudel::LAPIC_TIMER_HZ,
+        });
         Ok(EmuProtoPartition {
             backend: strudel::Backend::Interpreter,
             chaining: false,

@@ -6574,6 +6574,13 @@ mod tests {
     }
 
     #[test]
+    fn test_uefi_rejects_manual_clock_inputs() {
+        for value in ["tsc_frequency=2400000000", "apic_frequency=100000000"] {
+            assert!(Options::try_parse_from(["openvmm", "--uefi", value]).is_err());
+        }
+    }
+
+    #[test]
     fn test_guest_power_action_flags() {
         // Defaults preserve the historical behavior: reset and watchdog reboot,
         // power-off and crash keep the stopped VM.

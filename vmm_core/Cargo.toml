@@ -53,14 +53,12 @@ anyhow.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 futures-concurrency.workspace = true
+iced-x86 = { optional = true, workspace = true, features = ["std", "fast_fmt"] }
 parking_lot.workspace = true
 slab.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
-
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-iced-x86 = { optional = true, workspace = true, features = ["std", "fast_fmt"] }
 
 [dev-dependencies]
 test_with_tracing.workspace = true

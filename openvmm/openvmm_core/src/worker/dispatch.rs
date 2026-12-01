@@ -3599,6 +3599,7 @@ impl LoadedVmInner {
                 let regs =
                     super::vm_loaders::uefi::load_uefi(&super::vm_loaders::uefi::LoadUefiParams {
                         firmware,
+                        caps: self.partition.caps(),
                         gm: &self.gm,
                         processor_topology: &self.processor_topology,
                         mem_layout: &self.mem_layout,

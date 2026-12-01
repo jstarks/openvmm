@@ -851,8 +851,7 @@ async fn build_vps(
         nested_virt: false,
     };
     let proto = if count != 1 {
-        // xtask-fmt allow-target-arch cpu-intrinsic -- Host-native SMP execution fixture.
-        #[cfg(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(feature = "direct-ram", target_os = "linux", guest_is_native))]
         {
             assert!(apic);
             assert!(
@@ -867,8 +866,7 @@ async fn build_vps(
             );
             hv.new_long_mode_smp_fixture(config)
         }
-        // xtask-fmt allow-target-arch cpu-intrinsic -- Complement of the native SMP fixture.
-        #[cfg(not(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(feature = "direct-ram", target_os = "linux", guest_is_native)))]
         panic!("long-mode SMP fixture requires Linux x64 direct RAM");
     } else if apic {
         hv.new_partition(config)
@@ -893,8 +891,7 @@ async fn build_vps(
     (partition, binders, memory, keeper)
 }
 
-// xtask-fmt allow-target-arch cpu-intrinsic -- Host-native SMP execution fixture.
-#[cfg(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "direct-ram", target_os = "linux", guest_is_native))]
 #[async_test]
 async fn native_smp_shootdown_wakes_each_peer_after_a_shared_watch(driver: DefaultDriver) {
     use std::time::{Duration, Instant};

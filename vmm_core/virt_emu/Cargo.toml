@@ -28,6 +28,7 @@ memory_range.workspace = true
 virt.workspace = true
 x86_system.workspace = true
 strudel.workspace = true
+tracelimit.workspace = true
 strudel-snp-firmware.workspace = true
 psp.workspace = true
 thiserror.workspace = true
@@ -49,6 +50,7 @@ smallvec.workspace = true
 sparse_mmap = { workspace = true, optional = true }
 
 [dev-dependencies]
+sha2.workspace = true
 strudel = { workspace = true, features = ["test-support"] }
 x86_decode.workspace = true
 x86_system = { workspace = true, features = ["reference"] }

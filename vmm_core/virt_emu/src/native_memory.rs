@@ -21,13 +21,12 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::atomic::{Ordering, fence};
 use virt::PartitionMemoryMap;
-use x86_system::memory::physical::{self as physical, PhysicalRam};
+use x86_system::memory::physical::{
+    self as physical, AtomicOperation, AtomicResult, CodeToken, PhysicalRam,
+};
 use x86_system::ram_ranges::RangeError;
 #[cfg(test)]
-use x86_system::{
-    arch::integer,
-    memory::physical::{AtomicOperation, AtomicResult, CodeToken, CopyErrorKind},
-};
+use x86_system::{arch::integer, memory::physical::CopyErrorKind};
 
 /// Failure of the physical RAM interface, not an architectural guest exception.
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +96,7 @@ use x86_system::ram_ranges::RamRange as Mapping;
 /// pointers cannot identify those aliases.
 #[derive(Debug, Default)]
 pub struct PartitionMemory {
+    rmp: physical::RmpDomain,
     admission: Mutex<()>,
     vp_controls: Vec<strudel::VpControl>,
     mappings: RwLock<Vec<Mapping>>,
@@ -133,6 +133,10 @@ pub(crate) struct CodePreparation {
 }
 
 impl PartitionMemory {
+    pub(crate) fn rmp_domain(&self) -> &physical::RmpDomain {
+        &self.rmp
+    }
+
     pub(crate) fn for_vps(tracker: WriteTracker, vp_controls: Vec<strudel::VpControl>) -> Self {
         Self {
             vp_controls,
@@ -271,6 +275,7 @@ impl PartitionMemory {
             self.mappings.read()
         };
         NativeAccess {
+            rmp: &self.rmp,
             mappings,
             tracker: self.tracker.as_ref(),
             code: self.code.read(),
@@ -381,6 +386,7 @@ impl PartitionMemoryMap for PartitionMemory {
 #[derive(Debug)]
 #[must_use]
 pub struct NativeAccess<'a> {
+    rmp: &'a physical::RmpDomain,
     mappings: RwLockReadGuard<'a, Vec<Mapping>>,
     tracker: Option<&'a WriteTracker>,
     code: RwLockReadGuard<'a, CodeObservations>,
@@ -397,7 +403,7 @@ impl NativeAccess<'_> {
         // SAFETY: the read lease pins the populated coherent WB reservations
         // used for VP execution. map_range validates ordering, aliasing and
         // alignment. New watches and mapping changes require the write lease.
-        unsafe {
+        let inner = unsafe {
             x86_system::ram_ranges::borrow_ram(
                 &self.mappings,
                 &self.code.domain,
@@ -411,7 +417,95 @@ impl NativeAccess<'_> {
                     }
                 },
             )
+        };
+        NativeRam {
+            inner,
+            rmp: self.rmp,
         }
+    }
+}
+
+struct NativeRam<'a, R> {
+    inner: R,
+    rmp: &'a physical::RmpDomain,
+}
+
+impl<R: PhysicalRam> PhysicalRam for NativeRam<'_, R> {
+    type Error = R::Error;
+
+    fn rmp_domain(&self) -> Option<&physical::RmpDomain> {
+        Some(self.rmp)
+    }
+
+    fn direct_page(&self, page: u64) -> Option<physical::DirectPage<'_, Self>> {
+        let page = self.inner.direct_page(page)?;
+        // SAFETY: this wrapper only holds ram_ranges' CPU RAM view under the
+        // same mapping lease. Its direct pages support native atomics; retain
+        // its write-watch restriction instead of requalifying the mapping.
+        Some(unsafe {
+            physical::DirectPage::new(page.as_ptr(), page.writable()).with_native_atomics()
+        })
+    }
+
+    fn code_domain(&self) -> Option<&physical::CodeDomain> {
+        self.inner.code_domain()
+    }
+
+    fn code_token(&self, address: u64, length: u8) -> Option<&CodeToken> {
+        self.inner.code_token(address, length)
+    }
+
+    fn code_page_token(&self, base: u64) -> Option<&CodeToken> {
+        self.inner.code_page_token(base)
+    }
+
+    fn read_code_prefix(&self, address: u64, destination: &mut [u8]) -> Option<(CodeToken, usize)> {
+        self.inner.read_code_prefix(address, destination)
+    }
+
+    fn read<const N: usize>(&self, address: u64) -> Result<[u8; N], Self::Error> {
+        self.inner.read(address)
+    }
+
+    fn write<const N: usize>(&self, address: u64, value: [u8; N]) -> Result<(), Self::Error> {
+        self.inner.write(address, value)
+    }
+
+    fn read_bytes(
+        &self,
+        address: u64,
+        destination: &mut [u8],
+    ) -> Result<(), physical::CopyError<Self::Error>> {
+        self.inner.read_bytes(address, destination)
+    }
+
+    fn write_bytes(
+        &self,
+        address: u64,
+        source: &[u8],
+    ) -> Result<(), physical::CopyError<Self::Error>> {
+        self.inner.write_bytes(address, source)
+    }
+
+    fn write_bytes_observed(
+        &self,
+        address: u64,
+        source: &[u8],
+    ) -> Result<physical::WriteOutcome, physical::CopyError<Self::Error>> {
+        self.inner.write_bytes_observed(address, source)
+    }
+
+    fn atomic(
+        &self,
+        address: u64,
+        width: u8,
+        operation: AtomicOperation,
+    ) -> Result<AtomicResult, physical::CopyError<Self::Error>> {
+        self.inner.atomic(address, width, operation)
+    }
+
+    fn barrier(&self) {
+        self.inner.barrier();
     }
 }
 

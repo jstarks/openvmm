@@ -326,6 +326,7 @@ pub struct PetriVmConfigOpenVmm {
     arch: MachineArch,
     host_log_levels: Option<OpenvmmLogConfig>,
     config: Config,
+    hypervisor: Option<Resource<hypervisor_resources::HypervisorKind>>,
     skip_save_restore: bool,
 
     // Mesh host

@@ -6,14 +6,15 @@ Petri, keeping builds, caches, and logs on the host.
 ## Launcher and boot selection
 
 `[incubator]` selects the launcher and VM resources; `[boot]` selects the guest
-environment and defaults to `linux-direct`. These profiles run on x64 Linux
-hosts; OpenVMM requires KVM.
+environment and defaults to `linux-direct`. Native OpenVMM uses KVM on Linux
+or WHP on Windows. Strudel emulates x64 guests on x64 or ARM64 Linux/Windows
+without hardware nesting.
 
 | Launcher | Boot environment | Current support |
 |----------|------------------|-----------------|
 | `qemu-tcg` | `linux-direct` | AArch64 guest on x64 Linux |
-| `openvmm` | `linux-direct` | x64 Linux guest on x64 Linux |
-| `openvmm` | `mshv` | x64 mshv root partition on x64 Linux |
+| `openvmm` | `linux-direct` | Matching x64 or ARM64 Linux guest on Linux or Windows |
+| `openvmm` | `mshv` | x64 mshv root on native x64 Linux/Windows, or Strudel |
 | `qemu-tcg` | `mshv` | Not implemented |
 
 Registered VMM tests use [Petri nested tests](vmm.md#nested-tests), not an
@@ -36,6 +37,50 @@ Profile devices are provisioned for VFIO before the command runs.
 
 ## OpenVMM commands
 
+### Run an ARM64 Linux environment using WHP from WSL
+
+On Windows ARM64 with WHP already available, build and provision from WSL:
+
+```bash
+. build_support/setup_windows_cross.sh
+cargo xflowey incubator \
+  --profile petri/incubator/profiles/aarch64-openvmm.toml \
+  --target windows-aarch64 -- \
+  --no-pty -- /bin/sh -c 'uname -m; echo hello from WHP'
+```
+
+Follow [Windows cross-compilation setup](../getting_started/cross_compile.md)
+first. Both Incubator and outer OpenVMM run as native Windows executables;
+the guest agent remains a static Linux binary. Linux-direct provisioning
+uses the published ordinary test kernel and initrd, without firmware,
+hypervisor payloads, or EFI host-boot code. This is not an mshv environment:
+ARM64 nested virtualization is unsupported, and `/dev/mshv` is not expected.
+
+The target defaults to native Linux. Select `windows-aarch64` explicitly
+to avoid nested KVM under WSL; `windows-x64` is the equivalent on x64 Windows.
+The target must match the host architecture. Native OpenVMM also requires a
+matching guest architecture; explicit Strudel execution does not.
+
+Flowey converts its host-side paths to Windows paths in the prepared profile
+and command. Keep guest commands, `--guest-current-dir`, and `--guest-env`
+values in Linux guest form. The writable share is still `/share` in the
+guest, including when its host path is on the WSL filesystem. Environment
+variables inherited by the Windows runner follow Windows/WSLENV rules;
+prefer explicit `--guest-env` arguments when launching from WSL.
+`INCUBATOR_ENV` path lists use the runner host's separator (`;` on Windows)
+and are mapped to colon-separated Linux guest paths.
+
+Use `--kernel path/to/Image` for a local ARM64 kernel and `--prepare-only`
+to print a reusable direct `/bin/true` command with `--no-pty`. Replace
+`/bin/true` with your guest program and arguments. Run that command from WSL;
+no rebuilding or provisioning is needed between kernel edits at the same path.
+Linux-direct `--timeout` bounds boot only, not subsequent command execution.
+
+The WSL-to-Windows path currently supports noninteractive commands only.
+WSL presents Windows programs with redirected pipes even when the Linux parent
+has a terminal. Interactive guest PTYs, terminal-mode forwarding, and Ctrl-C
+forwarding across that boundary are deferred; use `--no-pty` for this workflow.
+
 ### Provision an mshv environment
 
 On an x64 Linux host with KVM and nested virtualization enabled:
@@ -46,16 +91,68 @@ cargo xflowey incubator \
   --timeout 600 --no-pty -- /bin/sh -c 'test -c /dev/mshv && uname -a'
 ```
 
-`--profile` is required. Provisioning currently supports only x64 OpenVMM
-profiles with `mshv` boot; other launcher, architecture, or boot combinations
+`--profile` is required. Provisioning supports OpenVMM Linux-direct, x64 OpenVMM
+mshv profiles; other launcher, architecture, or boot combinations
 are rejected. Flowey leaves the source file untouched and prepares a copy,
 preserving its VM settings and boot options while replacing `binary`,
 `host-boot`, `firmware`, and `boot-artifacts` with resolved paths. These source
 paths may be placeholders; use CLI artifact overrides to supply local inputs.
 
-This builds the native OpenVMM/Incubator pair, static x64 Pipette, and EFI host
-boot application; downloads the pinned mshv root kernel, firmware, shared
-test initrd, and verified hypervisor/loader RPMs; then boots and executes the
+### Run an x64 mshv root through Strudel
+
+Validated on native Windows ARM64 with one x64 VP: Pipette connection,
+shared-command execution, an exact 2 MiB output transfer, MSHV child-VP
+dispatch and clean shutdown. Strudel must include SSE2 PINSRW support for
+the x64 Pipette agent.
+
+The root kernel must include the NT HAL vector-reservation fix before this no-IR
+configuration can start the network, vsock and 9p drivers. The current pinned
+kernel lacks that fix; use an appropriate `--kernel` override.
+
+Select the software CPU explicitly, independently of `[boot]`. For example,
+from ARM64 WSL with the Windows cross tools already configured:
+
+```bash
+. build_support/setup_windows_cross.sh
+CARGO_INCREMENTAL=0 cargo xflowey incubator \
+  --profile petri/incubator/profiles/x86_64-strudel-mshv.toml \
+  --target windows-aarch64 --release \
+  --firmware path/to/runtime-timer/MSVM.fd \
+  --kernel path/to/reserved-vector/bzImage -- \
+  --timeout 300 --no-pty -- /bin/sh -ec 'test -c /dev/mshv; uname -a'
+```
+
+The profile sets `hypervisor = "strudel"`, one x64 VP, 2 GiB and nested
+virtualization. The runner and OpenVMM remain native ARM64 Windows programs;
+Pipette, the Linux root kernel and the EFI host-boot application are x64.
+Both native programs are built with the same x64 guest configuration for
+mesh protocol compatibility. Use `windows-x64`, `linux-aarch64`, or
+`linux-x64` for another supported native runner host.
+
+Strudel is never an automatic fallback for unavailable KVM or WHP. Profiles
+without `hypervisor`, or with `hypervisor = "native"`, retain native probing.
+The Strudel path disables outer Hyper-V enlightenments and uses the ordinary
+MSHV device/media recipe. Petri passes the selected hypervisor resource
+explicitly to the VM worker; no process-global environment switch is used.
+
+For mshv with Strudel, `--firmware` is required until compatible firmware is
+published and pinned. Supply mu_msvm interface 2.1 with loader-owned
+`HvDisabled` and TSC/APIC clock support. The build does not use a fixed TSC
+frequency macro, and there are no clock-frequency CLI knobs. Firmware and
+backend clock compatibility are checked by the existing UEFI loader.
+
+The normal provisioning overrides, writable `/share`, guest-command exit
+status and prepared-command workflow apply. To run a static x64 probe,
+place it under `--share` and execute its `/share/...` path. No custom boot
+script or hand-edited initrd is needed. This profile does not claim SMP,
+Patina, CVM or an x64 Linux child boot.
+
+### Provisioning and repeated execution
+
+This builds the native OpenVMM/Incubator pair and static guest Pipette. For
+mshv it also builds the EFI host boot application and acquires the pinned
+root kernel, firmware and hypervisor/loader payloads. Linux-direct uses the
+ordinary guest kernel; both use the shared test initrd. It then boots and executes the
 command. Everything after Flowey's `--` is passed directly to Incubator:
 execution options such as `--timeout`, `--guest-env`, and `--no-pty`, followed
 by the guest command (optionally separated by a second `--`). Flowey does not
@@ -82,10 +179,11 @@ Unchanged binaries are reused across kernel edits. Per-run logs remain in
 `results/incubator-*`; do not use the same directory concurrently.
 
 Use `--prepare-only` without a guest command to prepare everything and print
-a direct Incubator command for `/bin/sh`. Run that printed command for an
-interactive shell without going through Flowey again. Copy the generated
+a direct Incubator command (`/bin/sh` on Linux, `/bin/true` on Windows).
+Linux runners can use it for an interactive shell without going through
+Flowey again. Copy the generated
 profile before customizing it. `--kernel-cmdline` and `--hypervisor-cmdline`
-override the source profile's boot options without rebuilding EFI code.
+override the mshv source profile's boot options without rebuilding EFI code.
 
 `--initrd`, `--firmware`, and `--boot-artifacts` accept explicit local inputs.
 RPMs use Flowey's normal persistent cache; missing RPMs are downloaded as
@@ -249,7 +347,8 @@ authenticate signatures or implement shim's measurements.
 All environments copy the host CA bundle into the temporary initrd and export
 `SSL_CERT_FILE=/incubator-ca-certificates.crt` for guest TLS clients. A nonempty
 host `SSL_CERT_FILE` selects the bundle; otherwise a conventional Linux system
-bundle is required. An invalid or unreadable bundle fails the run. The guest
+bundle or the native Windows root certificate store is used.
+An invalid or unreadable bundle fails the run. The guest
 inherits that trust, including enterprise CAs, without copying private keys or
 disabling verification. Its clock is initialized from the host.
 
@@ -270,5 +369,7 @@ an unresponsive VMM can leave a host process requiring manual termination.
 Direct Incubator invocations preserve the guest exit code. Through xflowey,
 a nonzero guest exit fails the pipeline with Flowey's failure status instead.
 Unexpected VM exit/reset and timeouts fail.
-SIGINT/SIGTERM attempt cleanup; SIGKILL cannot. Temporary boot files are removed
+SIGINT/SIGTERM on Unix and native console Ctrl-C on Windows attempt cleanup;
+WSL-to-Windows Ctrl-C forwarding is not qualified. SIGKILL cannot.
+Temporary boot files are removed
 on normal teardown and handled errors; logs remain on the host.

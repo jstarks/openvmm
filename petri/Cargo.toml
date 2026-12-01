@@ -24,6 +24,7 @@ firmware_uefi_resources.workspace = true
 disk_vhd1.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
+hypervisor_resources.workspace = true
 openvmm_pcat_locator.workspace = true
 hyperv_ic_resources.workspace = true
 gdma_resources.workspace = true
@@ -111,6 +112,9 @@ x86defs.workspace = true
 [dev-dependencies]
 flate2.workspace = true
 test_with_tracing.workspace = true
+
+[build-dependencies]
+build_rs_guest_arch.workspace = true
 
 [lints]
 workspace = true

@@ -36,6 +36,15 @@ use vm_resource::IntoResource;
 use vmotherboard::ChipsetDeviceHandle;
 
 impl PetriVmConfigOpenVmm {
+    /// Select an explicit hypervisor resource rather than probing the native host.
+    pub fn with_hypervisor(
+        mut self,
+        hypervisor: vm_resource::Resource<hypervisor_resources::HypervisorKind>,
+    ) -> Self {
+        self.hypervisor = Some(hypervisor);
+        self
+    }
+
     /// Skip automatic save/restore verification for devices that do not support it.
     pub fn without_save_restore(mut self) -> Self {
         self.skip_save_restore = true;

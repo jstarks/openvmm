@@ -765,7 +765,7 @@ impl PetriVmConfigOpenVmm {
             input: mesh::Receiver::new(),
             vtl2_gfx: false,
             virtio_devices: vec![],
-            #[cfg(windows)]
+            #[cfg(all(windows, guest_is_native))]
             vpci_resources: vec![],
             debugger_rpc: None,
             rtc_delta_milliseconds: 0,
@@ -797,6 +797,7 @@ impl PetriVmConfigOpenVmm {
             arch,
             host_log_levels,
             config,
+            hypervisor: None,
             skip_save_restore: false,
             mesh,
 
@@ -1031,10 +1032,6 @@ impl PetriVmConfigSetupCore<'_> {
                         },
                 },
             ) => {
-                anyhow::ensure!(
-                    !(self.no_hv && self.arch == MachineArch::X86_64),
-                    "x86_64 UEFI firmware requires Hyper-V enlightenments"
-                );
                 let firmware = File::open(firmware.clone())
                     .context("Failed to open uefi firmware file")?
                     .into();

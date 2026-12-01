@@ -19,10 +19,8 @@ impl PetriVmBuilder<OpenVmmPetriBackend> {
     /// registered before or after this call. Segment 1 must be available.
     pub fn with_mshv_platform(self) -> Self {
         assert!(
-            self.arch() == MachineArch::X86_64
-                && MachineArch::host() == MachineArch::X86_64
-                && cfg!(any(windows, target_os = "linux")),
-            "mshv platform requires x86-64 Windows or Linux"
+            self.arch() == MachineArch::X86_64,
+            "mshv platform requires an x86-64 guest"
         );
         assert!(
             matches!(self.config.firmware, Firmware::Uefi { .. }),
@@ -236,6 +234,45 @@ mod tests {
             None => config,
         };
         Ok(config.with_private_virtio_devices())
+    }
+
+    #[test]
+    fn strudel_platform_keeps_explicit_backend_and_disables_enlightenments() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let firmware = tempfile::NamedTempFile::new()?;
+        let logs = PetriLogSource::file_only(temp.path())?;
+        pal_async::DefaultPool::run_with(async |driver| {
+            let builder = builder_with_guest(
+                &driver,
+                &logs,
+                firmware.path(),
+                mshv_guest(temp.path())?,
+                MachineArch::X86_64,
+            )?
+            .with_mshv_platform()
+            .with_no_hv()
+            .modify_backend(|backend| {
+                backend.with_hypervisor(
+                    hypervisor_resources::StrudelHandle {
+                        sev_probe: false,
+                        snp_bootstrap: false,
+                    }
+                    .into_resource(),
+                )
+            });
+            let config = configure(builder).await?;
+            let expected: vm_resource::Resource<hypervisor_resources::HypervisorKind> =
+                hypervisor_resources::StrudelHandle {
+                    sev_probe: false,
+                    snp_bootstrap: false,
+                }
+                .into_resource();
+            assert_eq!(config.hypervisor.as_ref().unwrap().id(), expected.id());
+            assert!(!config.config.hypervisor.with_hv);
+            assert!(config.config.hypervisor.nested_virt);
+            assert!(config.config.vmbus.is_none());
+            Ok(())
+        })
     }
 
     #[test]
@@ -478,9 +515,6 @@ mod tests {
 
     #[test]
     fn platform_composes_without_replacing_uefi_or_other_roots() -> anyhow::Result<()> {
-        if MachineArch::host() != MachineArch::X86_64 || !cfg!(any(windows, target_os = "linux")) {
-            return Ok(());
-        }
         let temp = tempfile::tempdir()?;
         let firmware = tempfile::NamedTempFile::new()?;
         let logs = PetriLogSource::file_only(temp.path())?;

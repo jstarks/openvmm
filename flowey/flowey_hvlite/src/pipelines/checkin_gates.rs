@@ -569,6 +569,7 @@ impl IntoPipeline for CheckinGatesCli {
         shared_linux_job = shared_linux_job.publish(pub_incubator, |incubator| {
             flowey_lib_hvlite::build_incubator::Request {
                 target: CommonTriple::X86_64_LINUX_GNU,
+                guest_arch: None,
                 profile: CommonProfile::from_release(release).into(),
                 incubator,
             }

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Prepare a standalone mshv Incubator using reusable build/acquisition nodes.
+//! Prepare a standalone Incubator using reusable build/acquisition nodes.
 
 use crate::common::CommonArch;
 use crate::common::CommonProfile;
@@ -11,6 +11,7 @@ use sha2::Digest as _;
 
 flowey_request! {
     pub struct Params {
+        pub target: CommonTriple,
         pub profile: CommonProfile,
         pub source_profile: String,
         pub working_dir: PathBuf,
@@ -46,6 +47,7 @@ impl SimpleFlowNode for Node {
 
     fn process_request(request: Self::Request, ctx: &mut NodeCtx<'_>) -> anyhow::Result<()> {
         let Params {
+            target,
             profile,
             source_profile,
             working_dir,
@@ -61,19 +63,43 @@ impl SimpleFlowNode for Node {
             incubator_args,
             done,
         } = request;
+        let source = parse_source_profile(&source_profile)?;
+        let mshv = source["boot"]["type"].as_str() == Some("mshv");
+        let strudel = source["incubator"]
+            .get("hypervisor")
+            .and_then(|v| v.as_str())
+            == Some("strudel");
+        anyhow::ensure!(
+            !strudel || !mshv || firmware.is_some(),
+            "Strudel mshv boot requires --firmware with loader-supplied timer support"
+        );
+        let arch = match source["incubator"]["arch"].as_str() {
+            Some("aarch64") => CommonArch::Aarch64,
+            Some("x86-64") => CommonArch::X86_64,
+            _ => unreachable!("source profile architecture was validated"),
+        };
+        let windows = matches!(
+            target.as_triple().operating_system,
+            target_lexicon::OperatingSystem::Windows
+        );
         ctx.config(crate::resolve_mshv_boot_artifacts::Config {
             local_path: boot_artifacts.map(|path| ConfigVar(ReadVar::from_static(path))),
         });
         let openvmm = ctx.reqv(|openvmm| crate::build_openvmm::Request {
             params: crate::build_openvmm::OpenvmmBuildParams {
-                target: CommonTriple::X86_64_LINUX_GNU,
+                target: target.clone(),
                 profile,
-                features: Default::default(),
+                features: if strudel {
+                    [crate::build_openvmm::OpenvmmFeature::Strudel].into()
+                } else {
+                    Default::default()
+                },
             },
             openvmm,
         });
         let incubator = ctx.reqv(|incubator| crate::build_incubator::Request {
-            target: CommonTriple::X86_64_LINUX_GNU,
+            target,
+            guest_arch: Some(arch),
             profile: if profile.to_release() {
                 crate::run_cargo_build::BuildProfile::Release
             } else {
@@ -82,38 +108,55 @@ impl SimpleFlowNode for Node {
             incubator,
         });
         let pipette = ctx.reqv(|pipette| crate::build_pipette::Request {
-            target: CommonTriple::X86_64_LINUX_MUSL,
+            target: match arch {
+                CommonArch::X86_64 => CommonTriple::X86_64_LINUX_MUSL,
+                CommonArch::Aarch64 => CommonTriple::AARCH64_LINUX_MUSL,
+            },
             profile,
             pipette,
         });
-        let host_boot =
-            ctx.reqv(|host_boot| crate::build_mshv_host_boot::Request { profile, host_boot });
-        let artifacts = ctx.reqv(|artifacts| crate::resolve_mshv_boot_artifacts::Request {
-            arch: CommonArch::X86_64,
-            artifacts,
+        let host_boot = mshv.then(|| {
+            ctx.reqv(|host_boot| crate::build_mshv_host_boot::Request { profile, host_boot })
+        });
+        let artifacts = mshv.then(|| {
+            ctx.reqv(|artifacts| crate::resolve_mshv_boot_artifacts::Request { arch, artifacts })
         });
         let kernel = kernel.map(ReadVar::from_static).unwrap_or_else(|| {
             ctx.reqv(|kernel| {
                 crate::resolve_openvmm_test_linux_kernel::Request::Get(
-                    crate::resolve_openvmm_test_linux_kernel::OpenvmmTestKernelFile::BzImage,
-                    CommonArch::X86_64,
-                    crate::resolve_openvmm_test_linux_kernel::LinuxTestKernelVersion::MshvTest,
+                    match (arch, mshv) {
+                        (CommonArch::X86_64, true) => {
+                            crate::resolve_openvmm_test_linux_kernel::OpenvmmTestKernelFile::BzImage
+                        }
+                        _ => {
+                            crate::resolve_openvmm_test_linux_kernel::OpenvmmTestKernelFile::Kernel
+                        }
+                    },
+                    arch,
+                    if mshv {
+                        crate::resolve_openvmm_test_linux_kernel::LinuxTestKernelVersion::MshvTest
+                    } else {
+                        crate::resolve_openvmm_test_linux_kernel::DEFAULT_LINUX_TEST_KERNEL_VERSION
+                    },
                     kernel,
                 )
             })
         });
         let initrd = initrd.map(ReadVar::from_static).unwrap_or_else(|| {
-            ctx.reqv(|initrd| {
-                crate::resolve_openvmm_test_initrd::Request::Get(CommonArch::X86_64, initrd)
-            })
+            ctx.reqv(|initrd| crate::resolve_openvmm_test_initrd::Request::Get(arch, initrd))
         });
-        let firmware = firmware.map(ReadVar::from_static).unwrap_or_else(|| {
-            ctx.reqv(|msvm_fd| crate::download_uefi_mu_msvm::Request::GetMsvmFd {
-                arch: CommonArch::X86_64,
-                flavor: None,
-                msvm_fd,
+        let firmware = if !mshv {
+            None
+        } else {
+            Some(match firmware {
+                Some(path) => ReadVar::from_static(path),
+                None => ctx.reqv(|msvm_fd| crate::download_uefi_mu_msvm::Request::GetMsvmFd {
+                    arch,
+                    flavor: None,
+                    msvm_fd,
+                }),
             })
-        });
+        };
 
         ctx.emit_rust_step("prepare standalone Incubator profile and command", |ctx| {
             let openvmm = openvmm.claim(ctx);
@@ -126,71 +169,95 @@ impl SimpleFlowNode for Node {
             let firmware = firmware.claim(ctx);
             done.claim(ctx);
             move |rt| {
-                let runner = rt.read(incubator).bin;
-                let crate::build_openvmm::OpenvmmOutput::LinuxBin { bin: openvmm, .. } =
-                    rt.read(openvmm)
-                else {
-                    unreachable!()
+                let runner = rt.read(incubator).executable();
+                let launcher = match rt.read(openvmm) {
+                    crate::build_openvmm::OpenvmmOutput::LinuxBin { bin, .. } => bin,
+                    crate::build_openvmm::OpenvmmOutput::WindowsBin { exe, .. } => exe,
                 };
                 let crate::build_pipette::PipetteOutput::LinuxBin { bin: pipette, .. } =
                     rt.read(pipette)
                 else {
                     unreachable!()
                 };
-                let host_boot = rt.read(host_boot).efi;
-                let artifacts = rt.read(artifacts).directory;
+                let host_boot = rt.read(host_boot).map(|output| output.efi);
+                let artifacts = rt.read(artifacts).map(|output| output.directory);
                 let kernel = rt.read(kernel);
                 let firmware = rt.read(firmware);
                 let initrd = rt.read(initrd);
                 fs_err::create_dir_all(&dir)?;
-                let runtime = stage_runtime(
-                    &dir.join("runtime"),
-                    &[
-                        ("openvmm", &openvmm),
-                        ("incubator", &runner),
-                        ("pipette", &pipette),
-                        ("mshv_host_boot.efi", &host_boot),
-                    ],
-                )?;
-                let openvmm = runtime.join("openvmm");
-                let runner = runtime.join("incubator");
-                let host_boot = runtime.join("mshv_host_boot.efi");
+                let launcher_name = if windows { "launcher.exe" } else { "launcher" };
+                let runner_name = if windows {
+                    "incubator.exe"
+                } else {
+                    "incubator"
+                };
+                let mut files = vec![
+                    (launcher_name, launcher.as_path()),
+                    (runner_name, runner.as_path()),
+                    ("pipette", pipette.as_path()),
+                ];
+                if let Some(host_boot) = &host_boot {
+                    files.push(("mshv_host_boot.efi", host_boot.as_path()));
+                }
+                let runtime = stage_runtime(&dir.join("runtime"), &files)?;
+                let launcher = runtime.join(launcher_name);
+                let runner = runtime.join(runner_name);
+                let host_boot = host_boot.map(|_| runtime.join("mshv_host_boot.efi"));
                 let pipette_path = runtime.join("pipette");
                 let relative_pipette = pipette_path.strip_prefix(&share)?;
                 let guest_pipette = format!("/share/{}", path_str(relative_pipette)?);
-
-                let config = resolve_profile(
-                    &source_profile,
-                    &openvmm,
-                    &host_boot,
-                    &firmware,
-                    &artifacts,
-                    kernel_cmdline.as_deref(),
-                    hypervisor_cmdline.as_deref(),
-                )?;
+                let windows_via_wsl = windows && flowey_lib_common::_util::running_in_wsl(rt);
+                let convert_path = |path: &Path| {
+                    if windows_via_wsl {
+                        flowey_lib_common::_util::wslpath::linux_to_win(rt, path)
+                    } else {
+                        Ok(path.to_path_buf())
+                    }
+                };
+                let launcher = convert_path(&launcher)?;
+                let config = if mshv {
+                    resolve_profile(
+                        &source_profile,
+                        &launcher,
+                        &convert_path(&host_boot.context("missing host boot application")?)?,
+                        &convert_path(&firmware.context("missing mshv firmware")?)?,
+                        &convert_path(&artifacts.context("missing mshv payloads")?)?,
+                        kernel_cmdline.as_deref(),
+                        hypervisor_cmdline.as_deref(),
+                    )?
+                } else {
+                    let mut config = parse_source_profile(&source_profile)?;
+                    config["incubator"]["binary"] = toml_edit::value(path_str(&launcher)?);
+                    config.to_string()
+                };
                 let profile_path = dir.join("profile.toml");
                 let profile_file = tempfile::NamedTempFile::new_in(&dir)?;
                 fs_err::write(profile_file.path(), config)?;
                 profile_file.persist(&profile_path)?;
                 let args = vec![
                     "--profile".into(),
-                    path_str(&profile_path)?.into(),
+                    path_str(&convert_path(&profile_path)?)?.into(),
                     "--kernel".into(),
-                    path_str(&kernel)?.into(),
+                    path_str(&convert_path(&kernel)?)?.into(),
                     "--initrd".into(),
-                    path_str(&initrd)?.into(),
+                    path_str(&convert_path(&initrd)?)?.into(),
                     "--share".into(),
-                    path_str(&share)?.into(),
+                    path_str(&convert_path(&share)?)?.into(),
                     "--guest-pipette".into(),
                     guest_pipette,
                     "--output-dir".into(),
-                    path_str(&dir.join("results"))?.into(),
+                    path_str(&convert_path(&dir.join("results"))?)?.into(),
                 ];
                 log::info!("Prepared profile: {}", profile_path.display());
                 if prepare_only {
+                    let default_command: &[&str] = if windows {
+                        &["--no-pty", "--", "/bin/true"]
+                    } else {
+                        &["--", "/bin/sh"]
+                    };
                     let command = std::iter::once(path_str(&runner)?)
                         .chain(args.iter().map(String::as_str))
-                        .chain(["--", "/bin/sh"])
+                        .chain(default_command.iter().copied())
                         .map(shell_word)
                         .collect::<Vec<_>>()
                         .join(" ");
@@ -215,11 +282,47 @@ pub fn parse_source_profile(contents: &str) -> anyhow::Result<toml_edit::Documen
     let incubator = config.get("incubator").context("missing [incubator]")?;
     let boot = config.get("boot").context("missing [boot]")?;
     anyhow::ensure!(
-        incubator.get("type").and_then(|v| v.as_str()) == Some("openvmm")
-            && incubator.get("arch").and_then(|v| v.as_str()) == Some("x86-64")
-            && boot.get("type").and_then(|v| v.as_str()) == Some("mshv"),
-        "Incubator provisioning currently supports only type=openvmm, arch=x86-64, boot.type=mshv profiles"
+        matches!(
+            (
+                incubator.get("type").and_then(|v| v.as_str()),
+                incubator.get("arch").and_then(|v| v.as_str())
+            ),
+            (Some("openvmm"), Some("x86-64" | "aarch64"))
+        ),
+        "Incubator provisioning supports OpenVMM profiles"
     );
+    anyhow::ensure!(
+        match boot.get("type").and_then(|v| v.as_str()) {
+            Some("linux-direct") =>
+                incubator.get("type").and_then(|v| v.as_str()) == Some("openvmm"),
+            Some("mshv") => incubator.get("arch").and_then(|v| v.as_str()) == Some("x86-64"),
+            _ => false,
+        },
+        "Incubator provisioning supports OpenVMM Linux-direct or x64 mshv"
+    );
+    if incubator.get("arch").and_then(|v| v.as_str()) == Some("aarch64") {
+        anyhow::ensure!(
+            incubator.get("nested-virt").and_then(|v| v.as_bool()) != Some(true),
+            "OpenVMM ARM64 Incubator does not support nested virtualization"
+        );
+    }
+    let hypervisor = incubator
+        .get("hypervisor")
+        .map(|value| {
+            value
+                .as_str()
+                .context("Incubator hypervisor must be a string")
+        })
+        .transpose()?;
+    match hypervisor {
+        None | Some("native") => {}
+        Some("strudel") => anyhow::ensure!(
+            incubator.get("arch").and_then(|v| v.as_str()) == Some("x86-64")
+                && incubator.get("processors").and_then(|v| v.as_integer()) == Some(1),
+            "Strudel Incubator currently supports one x86-64 VP"
+        ),
+        _ => anyhow::bail!("unsupported Incubator hypervisor"),
+    }
     Ok(config)
 }
 
@@ -313,13 +416,63 @@ mod tests {
 
     const SOURCE_PROFILE: &str =
         include_str!("../../../../petri/incubator/profiles/x86_64-mshv.toml");
+    const ARM64_DIRECT_PROFILE: &str =
+        include_str!("../../../../petri/incubator/profiles/aarch64-openvmm.toml");
+    const STRUDEL_PROFILE: &str =
+        include_str!("../../../../petri/incubator/profiles/x86_64-strudel-mshv.toml");
+
+    #[test]
+    fn strudel_selection_survives_windows_artifact_resolution() -> anyhow::Result<()> {
+        let output = resolve_profile(
+            STRUDEL_PROFILE,
+            Path::new("C:\\runtime\\launcher.exe"),
+            Path::new("C:\\runtime\\mshv_host_boot.efi"),
+            Path::new("C:\\firmware\\MSVM.fd"),
+            Path::new("C:\\payloads"),
+            None,
+            None,
+        )?;
+        let config = parse_source_profile(&output)?;
+        assert_eq!(config["incubator"]["hypervisor"].as_str(), Some("strudel"));
+        assert_eq!(config["incubator"]["arch"].as_str(), Some("x86-64"));
+        assert_eq!(config["incubator"]["processors"].as_integer(), Some(1));
+        assert_eq!(
+            config["boot"]["firmware"].as_str(),
+            Some("C:\\firmware\\MSVM.fd")
+        );
+        for invalid in [
+            STRUDEL_PROFILE.replace("processors = 1", "processors = 2"),
+            STRUDEL_PROFILE.replace("hypervisor = \"strudel\"", "hypervisor = 1"),
+            STRUDEL_PROFILE.replace("hypervisor = \"strudel\"", "hypervisor = \"unknown\""),
+        ] {
+            assert!(parse_source_profile(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arm64_linux_direct_needs_no_mshv_artifacts_or_nested_virtualization() -> anyhow::Result<()> {
+        let config = parse_source_profile(ARM64_DIRECT_PROFILE)?;
+        assert_eq!(config["boot"]["type"].as_str(), Some("linux-direct"));
+        assert!(config["boot"].get("boot-artifacts").is_none());
+        assert!(
+            parse_source_profile(
+                &ARM64_DIRECT_PROFILE.replace("nested-virt = false", "nested-virt = true")
+            )
+            .is_err()
+        );
+        assert!(
+            parse_source_profile(&ARM64_DIRECT_PROFILE.replace("linux-direct", "mshv")).is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn unsupported_profiles_are_rejected_before_provisioning() {
         for source in [
             SOURCE_PROFILE.replace("type = \"openvmm\"", "type = \"qemu-tcg\""),
             SOURCE_PROFILE.replace("arch = \"x86-64\"", "arch = \"aarch64\""),
-            SOURCE_PROFILE.replace("type = \"mshv\"", "type = \"linux-direct\""),
+            SOURCE_PROFILE.replace("type = \"mshv\"", "type = \"unknown\""),
             "[incubator]\ntype = 'openvmm'\narch = 'x86-64'\n".into(),
         ] {
             assert!(parse_source_profile(&source).is_err());

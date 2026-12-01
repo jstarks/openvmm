@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 pub enum OpenvmmFeature {
     Gdb,
     Tpm,
+    Strudel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -91,6 +92,9 @@ impl FlowNode for Node {
             openvmm_bin,
         ) in requests
         {
+            let extra_env = features.contains(&OpenvmmFeature::Strudel).then(|| {
+                ReadVar::from_static([("OPENVMM_GUEST_TARGET".into(), "x86_64".into())].into())
+            });
             let output = ctx.reqv(|v| crate::run_cargo_build::Request {
                 crate_name: "openvmm".into(),
                 out_name: "openvmm".into(),
@@ -103,6 +107,7 @@ impl FlowNode for Node {
                             match f {
                                 OpenvmmFeature::Gdb => "gdb",
                                 OpenvmmFeature::Tpm => "tpm",
+                                OpenvmmFeature::Strudel => "strudel",
                             }
                             .into()
                         })
@@ -110,7 +115,7 @@ impl FlowNode for Node {
                 ),
                 target: target.as_triple(),
                 no_split_dbg_info: false,
-                extra_env: None,
+                extra_env,
                 pre_build_deps: pre_build_deps.clone(),
                 output: v,
             });

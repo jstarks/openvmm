@@ -59,6 +59,9 @@ use vmm_core::partition_unit::VpRunner;
 
 /// A base partition, with methods needed at rutnime along with methods to initialize the vm.
 pub trait HvlitePartition: Any + Inspect + Send + Sync + RequestYield {
+    /// Registers partition-owned services used when resolving devices.
+    fn add_resource_resolvers(&self, resolver: &mut vm_resource::ResourceResolver);
+
     /// Gets a line set target to trigger local APIC LINTs.
     ///
     /// The line number is the VP index times 2, plus the LINT number (0 or 1).
@@ -207,6 +210,10 @@ impl<T> HvlitePartition for T
 where
     T: BasicPartitionStateAccess + ArchPartition + PartitionMemoryMapper + PartitionAccessState,
 {
+    fn add_resource_resolvers(&self, resolver: &mut vm_resource::ResourceResolver) {
+        Partition::add_resource_resolvers(self, resolver);
+    }
+
     #[cfg(guest_arch = "x86_64")]
     fn into_lint_target(self: Arc<Self>, vtl: Vtl) -> Arc<dyn LineSetTarget> {
         Arc::new(vmm_core::emuplat::apic::ApicLintLineTarget::new(self, vtl))

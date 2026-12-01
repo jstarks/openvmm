@@ -543,13 +543,19 @@ impl Hypervisor for NativeHypervisor {
                 "native RAM requires RCpc/LSE on ARM64 and LSE2 on Linux ARM64",
             ));
         }
+        // xtask-fmt allow-target-arch cpu-intrinsic -- Native SMP is validated only on Linux x64.
         let max_vps = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             4
         } else {
             1
         };
         let mut proto = EmuHypervisor.partition(
-            config, true, true, true, max_vps, (self.sev_probe, self.snp_bootstrap),
+            config,
+            true,
+            true,
+            true,
+            max_vps,
+            (self.sev_probe, self.snp_bootstrap),
         )?;
         proto.backend = strudel::Backend::Native;
         proto.chaining = true;
@@ -579,6 +585,7 @@ impl EmuHypervisor {
         test,
         feature = "direct-ram",
         target_os = "linux",
+        // xtask-fmt allow-target-arch cpu-intrinsic -- Host-native SMP execution fixture.
         target_arch = "x86_64"
     ))]
     pub(crate) fn new_long_mode_smp_fixture(
@@ -631,8 +638,16 @@ impl EmuHypervisor {
                 nrips,
                 npt,
                 sev_probe,
-                rmp_base: if snp_bootstrap { pci_resources::SNP_BOOTSTRAP_RMP_BASE } else { 0 },
-                rmp_end: if snp_bootstrap { pci_resources::SNP_BOOTSTRAP_RMP_END - 1 } else { 0 },
+                rmp_base: if snp_bootstrap {
+                    pci_resources::SNP_BOOTSTRAP_RMP_BASE
+                } else {
+                    0
+                },
+                rmp_end: if snp_bootstrap {
+                    pci_resources::SNP_BOOTSTRAP_RMP_END - 1
+                } else {
+                    0
+                },
                 ..x86_system::arch::svm::BASIC
             }
         } else {
@@ -710,7 +725,9 @@ impl ProtoPartition for EmuProtoPartition {
                     range.start() <= self.svm.rmp_base && range.end() > self.svm.rmp_end
                 })
             {
-                return Err(Error::Profile("SNP bootstrap RMP is not backed by partition RAM"));
+                return Err(Error::Profile(
+                    "SNP bootstrap RMP is not backed by partition RAM",
+                ));
             }
         }
         let control = Arc::new(Control::new(self.architectural_apic, &self.apic_ids));
@@ -891,6 +908,10 @@ impl virt::X86Partition for EmuPartition {
     }
 }
 impl Partition for EmuPartition {
+    fn add_resource_resolvers(&self, resolver: &mut vm_resource::ResourceResolver) {
+        resolver.add_resolver(crate::psp::RmpDomainResolver(self.ram.rmp_domain().clone()));
+    }
+
     fn initial_vp_state_source(&self) -> InitialVpStateSource {
         InitialVpStateSource::Registers
     }

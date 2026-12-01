@@ -7,11 +7,15 @@ use chipset_device::ChipsetDevice;
 use chipset_device::io::{IoError, IoResult};
 use chipset_device::mmio::MmioIntercept;
 use chipset_device::pci::{ByteEnabledDwordRead, ByteEnabledDwordWrite, PciConfigSpace};
+use chipset_device::poll_device::PollDevice;
 use device_emulators::{ReadWriteRequestType, read_as_u32_chunks, write_as_u32_chunks};
+use pal_async::timer::{Instant, PolledTimer};
 use pci_core::capabilities::msix::MsixEmulator;
 use pci_core::cfg_space_emu::{BarMemoryKind, ConfigSpaceType0Emulator, DeviceBars};
 use pci_core::spec::hwid::{ClassCode, HardwareIds, ProgrammingInterface, Subclass};
 use pci_resources::{ResolvePciDeviceHandleParams, ResolvedPciDevice};
+use std::task::{Context, Waker};
+use std::time::Duration;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
 use vmcore::save_restore::{RestoreError, SaveError, SaveRestore, SavedStateNotSupported};
@@ -27,7 +31,8 @@ pub trait CommandBackend: Send {
     /// Execute a command at a VM system physical address, completing all
     /// response writes before returning the firmware status. A hardware
     /// backend must not pass guest addresses or commands directly to the PSP.
-    fn execute(&mut self, command: u32, address: u64) -> u16;
+    /// `None` retains the request for retry, without publishing completion.
+    fn execute(&mut self, command: u32, address: u64) -> Option<u16>;
 
     /// Reset this VM's command state, not the physical platform.
     fn reset(&mut self);
@@ -40,6 +45,14 @@ struct Mailbox {
     response: u32,
     interrupt_enable: u32,
     interrupt_status: u32,
+    pending: Option<Command>,
+}
+
+#[derive(inspect::Inspect)]
+struct Command {
+    id: u32,
+    address: u64,
+    ioc: bool,
 }
 
 impl Mailbox {
@@ -63,18 +76,35 @@ impl Mailbox {
             }
             0x10610 => self.interrupt_enable = value & COMPLETE,
             0x10614 => self.interrupt_status &= !value,
-            0x10580 if value & RESPONSE == 0 => {
+            0x10580 if value & RESPONSE == 0 && self.pending.is_none() => {
                 let command = (value >> 16) & 0x7ff;
-                let status = backend.execute(command, self.address);
-                self.response = RESPONSE | (command << 16) | u32::from(status);
-                if value & IOC != 0 {
-                    self.interrupt_status |= COMPLETE;
-                    return self.interrupt_enable & COMPLETE != 0;
-                }
+                self.response = value;
+                self.pending = Some(Command {
+                    id: command,
+                    address: self.address,
+                    ioc: value & IOC != 0,
+                });
+                return self.retry(backend);
             }
             _ => {}
         }
         false
+    }
+
+    fn retry(&mut self, backend: &mut dyn CommandBackend) -> bool {
+        let Some(command) = &self.pending else {
+            return false;
+        };
+        let Some(status) = backend.execute(command.id, command.address) else {
+            return false;
+        };
+        self.response = RESPONSE | (command.id << 16) | u32::from(status);
+        let ioc = command.ioc;
+        self.pending = None;
+        if ioc {
+            self.interrupt_status |= COMPLETE;
+        }
+        ioc && self.interrupt_enable & COMPLETE != 0
     }
 }
 
@@ -88,6 +118,12 @@ struct Psp {
     interrupt: Interrupt,
     #[inspect(skip)]
     backend: Box<dyn CommandBackend>,
+    #[inspect(skip)]
+    waker: Option<Waker>,
+    #[inspect(skip)]
+    retry_timer: PolledTimer,
+    #[inspect(skip)]
+    retry_at: Option<Instant>,
 }
 
 /// Attach a PSP using the caller's command backend.
@@ -95,6 +131,7 @@ pub fn new_device(
     input: ResolvePciDeviceHandleParams<'_>,
     backend: Box<dyn CommandBackend>,
 ) -> ResolvedPciDevice {
+    let retry_timer = PolledTimer::new(&input.driver_source.simple());
     let (msix, capability) = MsixEmulator::new(4, 1, input.dma_target.msi_target());
     let interrupt = msix.interrupt(0).expect("one MSI-X vector");
     let regs = input.register_mmio.new_io_region("psp", BAR_SIZE);
@@ -122,6 +159,9 @@ pub fn new_device(
         msix,
         interrupt,
         backend,
+        waker: None,
+        retry_timer,
+        retry_at: None,
     }
     .into()
 }
@@ -133,6 +173,35 @@ impl ChipsetDevice for Psp {
 
     fn supports_pci(&mut self) -> Option<&mut dyn PciConfigSpace> {
         Some(self)
+    }
+
+    fn supports_poll_device(&mut self) -> Option<&mut dyn PollDevice> {
+        Some(self)
+    }
+}
+
+impl PollDevice for Psp {
+    fn poll_device(&mut self, cx: &mut Context<'_>) {
+        self.waker = Some(cx.waker().clone());
+        if self.mailbox.pending.is_none() {
+            return;
+        }
+        if let Some(deadline) = self.retry_at
+            && self.retry_timer.poll_until(cx, deadline).is_pending()
+        {
+            return;
+        }
+        self.retry_at = None;
+        if self.mailbox.retry(self.backend.as_mut()) {
+            self.interrupt.deliver();
+        }
+        if self.mailbox.pending.is_some() {
+            let deadline = Instant::now().saturating_add(Duration::from_millis(1));
+            self.retry_at = Some(deadline);
+            if self.retry_timer.poll_until(cx, deadline).is_ready() {
+                cx.waker().wake_by_ref();
+            }
+        }
     }
 }
 
@@ -173,6 +242,11 @@ impl MmioIntercept for Psp {
                 ) {
                     self.interrupt.deliver();
                 }
+                if self.mailbox.pending.is_some()
+                    && let Some(waker) = &self.waker
+                {
+                    waker.wake_by_ref();
+                }
             }
             Some((4, offset)) => {
                 write_as_u32_chunks(offset, data, |offset, ty| match ty {
@@ -197,6 +271,7 @@ impl ChangeDeviceState for Psp {
     async fn reset(&mut self) {
         self.config.reset();
         self.mailbox = Mailbox::default();
+        self.retry_at = None;
         self.backend.reset();
     }
 }
@@ -221,14 +296,49 @@ mod tests {
     struct Backend(Vec<(u32, u64)>);
 
     impl CommandBackend for Backend {
-        fn execute(&mut self, command: u32, address: u64) -> u16 {
+        fn execute(&mut self, command: u32, address: u64) -> Option<u16> {
             self.0.push((command, address));
-            0x1a
+            Some(0x1a)
         }
 
         fn reset(&mut self) {
             self.0.clear();
         }
+    }
+
+    #[test]
+    fn retries_captured_command_without_early_completion() {
+        struct BusyBackend {
+            ready: bool,
+            calls: Vec<(u32, u64)>,
+        }
+        impl CommandBackend for BusyBackend {
+            fn execute(&mut self, command: u32, address: u64) -> Option<u16> {
+                self.calls.push((command, address));
+                self.ready.then_some(0)
+            }
+            fn reset(&mut self) {}
+        }
+        let mut mailbox = Mailbox::default();
+        let mut backend = BusyBackend {
+            ready: false,
+            calls: Vec::new(),
+        };
+        mailbox.write(0x10610, COMPLETE, &mut backend);
+        mailbox.write(0x105e0, 0x1234, &mut backend);
+        assert!(!mailbox.write(0x10580, (0xa1 << 16) | IOC, &mut backend));
+        assert_eq!(mailbox.read(0x10580) & RESPONSE, 0);
+        assert_eq!(mailbox.read(0x10614), 0);
+        mailbox.write(0x105e0, 0x5678, &mut backend);
+        assert!(!mailbox.write(0x10580, 0xa2 << 16, &mut backend));
+        assert!(!mailbox.retry(&mut backend));
+        backend.ready = true;
+        assert!(mailbox.retry(&mut backend));
+        assert_eq!(backend.calls, [(0xa1, 0x1234); 3]);
+        assert_eq!(mailbox.read(0x10580), RESPONSE | (0xa1 << 16));
+        assert_eq!(mailbox.read(0x10614), COMPLETE);
+        assert!(!mailbox.retry(&mut backend));
+        assert_eq!(backend.calls.len(), 3);
     }
 
     #[test]

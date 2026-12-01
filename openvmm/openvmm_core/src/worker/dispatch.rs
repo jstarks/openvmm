@@ -1661,6 +1661,7 @@ impl InitializedVm {
         } = self;
 
         let mut resolver = ResourceResolver::new();
+        partition.add_resource_resolvers(&mut resolver);
 
         // Expose the partition reference time source, if available.
         if cfg.hypervisor.with_hv {
@@ -1743,13 +1744,15 @@ impl InitializedVm {
         let halt_vps = Arc::new(halt_vps);
 
         resolver.add_resolver(vmm_core::platform_resolvers::HaltResolver(halt_vps.clone()));
-        let snp_bootstrap = cfg.pcie_devices.iter().any(|device| {
-            device.resource.id() == pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID
-        });
-        if snp_bootstrap || cfg
+        let snp_bootstrap = cfg
             .pcie_devices
             .iter()
-            .any(|device| device.resource.id() == pci_resources::STRUDEL_PSP_RESOURCE_ID)
+            .any(|device| device.resource.id() == pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID);
+        if snp_bootstrap
+            || cfg
+                .pcie_devices
+                .iter()
+                .any(|device| device.resource.id() == pci_resources::STRUDEL_PSP_RESOURCE_ID)
         {
             resolver.add_resolver(vmm_core::platform_resolvers::PspHostMemoryResolver(
                 gm.clone(),

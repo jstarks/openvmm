@@ -541,6 +541,9 @@ pub enum InitialVpStateSource {
 
 /// Methods for manipulating a VM partition.
 pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
+    /// Registers partition-owned services used when resolving devices.
+    fn add_resource_resolvers(&self, _resolver: &mut vm_resource::ResourceResolver) {}
+
     /// Returns the source of the initial virtual processor state.
     fn initial_vp_state_source(&self) -> InitialVpStateSource;
 

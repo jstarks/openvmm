@@ -6,6 +6,7 @@
 use guestmem::GuestMemory;
 use mesh::MeshPayload;
 use pci_resources::{ResolvePciDeviceHandleParams, ResolvedPciDevice};
+use std::convert::Infallible;
 use strudel_snp_firmware::{Firmware, Memory};
 use vm_resource::kind::PciDeviceHandleKind;
 use vm_resource::{
@@ -13,11 +14,16 @@ use vm_resource::{
     ResourceResolver, declare_static_async_resolver,
 };
 use x86_system::arch::snp::RmpLayout;
+use x86_system::memory::physical::RmpDomain;
 
-struct PhysicalMemory(GuestMemory);
+struct PhysicalMemory(GuestMemory, RmpDomain);
 
 impl Memory for PhysicalMemory {
     type Error = guestmem::GuestMemoryError;
+
+    fn rmp_domain(&self) -> &RmpDomain {
+        &self.1
+    }
 
     fn read_at(&self, address: u64, bytes: &mut [u8]) -> Result<(), Self::Error> {
         self.0.read_at(address, bytes).inspect_err(|error| {
@@ -46,16 +52,18 @@ struct StrudelBackend {
 }
 
 impl ::psp::CommandBackend for StrudelBackend {
-    fn execute(&mut self, command: u32, address: u64) -> u16 {
-        let status = self.firmware.execute(command, address, &self.ram);
+    fn execute(&mut self, command: u32, address: u64) -> Option<u16> {
+        let status = self.firmware.execute(command, address, &self.ram).ok()?;
         if status != 0 {
             tracing::debug!(command, status, "PSP command rejected");
         }
-        status
+        Some(status)
     }
 
     fn reset(&mut self) {
-        self.firmware.reset();
+        if !self.firmware.reset() {
+            tracelimit::warn_ratelimited!("PSP reset retained active SNP firmware state");
+        }
     }
 }
 
@@ -79,6 +87,27 @@ pub use pci_resources::{SNP_BOOTSTRAP_RMP_BASE, SNP_BOOTSTRAP_RMP_END};
 
 /// Resolves the Strudel PSP endpoint.
 pub struct PspResolver;
+
+pub(crate) struct RmpDomainResolver(pub RmpDomain);
+
+pub(crate) enum RmpDomainKind {}
+
+impl vm_resource::ResourceKind for RmpDomainKind {
+    const NAME: &'static str = "strudel_rmp_domain";
+}
+
+impl vm_resource::CanResolveTo<RmpDomain> for RmpDomainKind {
+    type Input<'a> = ();
+}
+
+impl vm_resource::ResolveResource<RmpDomainKind, PlatformResource> for RmpDomainResolver {
+    type Output = RmpDomain;
+    type Error = Infallible;
+
+    fn resolve(&self, _: PlatformResource, _: ()) -> Result<RmpDomain, Infallible> {
+        Ok(self.0.clone())
+    }
+}
 
 declare_static_async_resolver!(
     PspResolver,
@@ -132,12 +161,42 @@ impl PspResolver {
         let pci_resources::PspHostMemory(ram) = resolver
             .resolve::<pci_resources::PspHostMemoryKind, _>(PlatformResource.into_resource(), ())
             .await?;
+        let domain = resolver
+            .resolve::<RmpDomainKind, _>(PlatformResource.into_resource(), ())
+            .await?;
         Ok(::psp::new_device(
             input,
             Box::new(StrudelBackend {
                 firmware: Firmware::new(rmp),
-                ram: PhysicalMemory(ram),
+                ram: PhysicalMemory(ram, domain),
             }),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm_resource::ResolveResource;
+    use x86_system::memory::physical::PhysicalRam;
+
+    #[test]
+    fn firmware_and_cpu_leases_share_the_resolved_domain() {
+        let partition = crate::native_memory::PartitionMemory::new();
+        let domain = RmpDomainResolver(partition.rmp_domain().clone())
+            .resolve(PlatformResource, ())
+            .unwrap();
+        let firmware = PhysicalMemory(GuestMemory::empty(), domain);
+        let lease = partition.access();
+        let ram = lease.ram();
+        let mutation = firmware.rmp_domain().begin_mutation().unwrap();
+        assert!(ram.rmp_domain().unwrap().begin_mutation().is_none());
+        drop(mutation);
+        assert!(ram.rmp_domain().unwrap().begin_mutation().is_some());
+        let next_lease = partition.access();
+        let next_ram = next_lease.ram();
+        let mutation = next_ram.rmp_domain().unwrap().begin_mutation().unwrap();
+        assert!(firmware.rmp_domain().begin_mutation().is_none());
+        drop(mutation);
     }
 }

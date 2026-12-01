@@ -851,6 +851,7 @@ async fn build_vps(
         nested_virt: false,
     };
     let proto = if count != 1 {
+        // xtask-fmt allow-target-arch cpu-intrinsic -- Host-native SMP execution fixture.
         #[cfg(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64"))]
         {
             assert!(apic);
@@ -866,6 +867,7 @@ async fn build_vps(
             );
             hv.new_long_mode_smp_fixture(config)
         }
+        // xtask-fmt allow-target-arch cpu-intrinsic -- Complement of the native SMP fixture.
         #[cfg(not(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64")))]
         panic!("long-mode SMP fixture requires Linux x64 direct RAM");
     } else if apic {
@@ -891,6 +893,7 @@ async fn build_vps(
     (partition, binders, memory, keeper)
 }
 
+// xtask-fmt allow-target-arch cpu-intrinsic -- Host-native SMP execution fixture.
 #[cfg(all(feature = "direct-ram", target_os = "linux", target_arch = "x86_64"))]
 #[async_test]
 async fn native_smp_shootdown_wakes_each_peer_after_a_shared_watch(driver: DefaultDriver) {
@@ -1875,7 +1878,7 @@ async fn cpu_check_far_return_cpuid_and_flag_stack_use_actual_vp_state(driver: D
         let mut expected = initial;
         expected.rax = 0x00a00f11;
         expected.rbx = 0x10800;
-        expected.rcx = 0x2000;
+        expected.rcx = (1 << 13) | (1 << 26) | (1 << 30);
         expected.rdx = 0x078bf9ff;
         expected.cs.selector = 16;
         expected.rip = CODE + if iret { 24 } else { 25 };
@@ -2592,8 +2595,11 @@ async fn watch_between_uncounted_runs_revokes_a_warm_writable_binding(driver: De
 #[async_test]
 async fn watched_store_redispatches_even_when_executing_page_is_unchanged(driver: DefaultDriver) {
     let (mut bytes, owned) = fixture();
-    // mov [rdi],rax; inc rax; dec ecx; jnz start
-    let code = [0x48, 0x89, 0x07, 0x48, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xf6];
+    // Let cold code observation finish before the first watched store.
+    // jmp next; mov [rdi],rax; inc rax; dec ecx; jnz store
+    let code = [
+        0xeb, 0, 0x48, 0x89, 0x07, 0x48, 0xff, 0xc0, 0xff, 0xc9, 0x75, 0xf6,
+    ];
     bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
     let mut cpu = owned.core.cpu;
     cpu.gpr[0] = 0;
@@ -2617,7 +2623,7 @@ async fn watched_store_redispatches_even_when_executing_page_is_unchanged(driver
     assert!(executing.is_valid());
     assert!(!destination.is_valid());
     assert!(vp.execution_diagnostics().unwrap().code_write_exits > 0);
-    assert_eq!(vp.native_diagnostics().unwrap().retired, 128);
+    assert_eq!(vp.native_diagnostics().unwrap().retired, 129);
     assert_eq!(memory.read_plain::<u64>(0x16000).unwrap(), 31);
 }
 

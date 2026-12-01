@@ -8671,6 +8671,7 @@ version = "0.1.0"
 dependencies = [
  "iced-x86",
  "strudel-core",
+ "tracing",
 ]
 
 [[package]]

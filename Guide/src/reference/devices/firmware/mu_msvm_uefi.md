@@ -57,8 +57,9 @@ Strudel reports its 1 GHz TSC and 100 MHz local APIC clock. No manual frequency
 options or host-clock assumptions are needed. Backends that cannot report both
 clocks cannot use this unenlightened firmware profile.
 The same firmware image can accept different backend clocks on subsequent loads.
-On both architectures, OpenVMM sets `HvDisabled` in the existing configuration
-flags for ordinary unenlightened boots. Only X64 also needs the timer record.
+On both architectures, OpenVMM sets `HvDisabled` (bit 35) in the existing configuration
+flags for ordinary unenlightened boots; bit 34 is `TpmLargeBuffersEnabled`.
+Only X64 also needs the timer record.
 Firmware resolves policy during startup, not on the first timer read.
 A clear bit or absent flags record preserves legacy platform selection:
 Hyper-V/MSHV on X64, or the existing SEC register argument on AArch64.

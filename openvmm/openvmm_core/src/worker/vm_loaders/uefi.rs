@@ -545,7 +545,8 @@ mod tests {
                 assert_eq!(header.length, 16);
                 let (flags, rest) = config::Flags::read_from_prefix(rest).unwrap();
                 assert!(flags.hv_disabled());
-                assert_eq!(flags.as_bytes(), &(1u64 << 34).to_le_bytes());
+                assert!(!flags.tpm_large_buffers_enabled());
+                assert_eq!(flags.as_bytes(), &(1u64 << 35).to_le_bytes());
                 let (header, rest) = config::Header::read_from_prefix(rest).unwrap();
                 assert_eq!(
                     header.structure_type,

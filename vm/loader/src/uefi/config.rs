@@ -339,9 +339,10 @@ pub struct Flags {
     pub pci_resources_pre_assigned: bool,
     pub force_dma_bounce_enabled: bool,
     pub ipmi_enabled: bool,
+    pub tpm_large_buffers_enabled: bool,
     pub hv_disabled: bool,
 
-    #[bits(29)]
+    #[bits(28)]
     _reserved: u64,
 }
 

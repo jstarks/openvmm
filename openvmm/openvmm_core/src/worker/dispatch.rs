@@ -1714,6 +1714,19 @@ impl InitializedVm {
         } else {
             None
         };
+        let snp_rmp_provider = if snp_bootstrap {
+            Some(
+                resolver
+                    .resolve::<pci_resources::SnpRmpLayoutKind, _>(
+                        vm_resource::PlatformResource.into_resource(),
+                        (),
+                    )
+                    .await
+                    .context("resolving shared SNP RMP geometry")?,
+            )
+        } else {
+            None
+        };
         if snp_bootstrap
             || cfg
                 .pcie_devices
@@ -2636,7 +2649,7 @@ impl InitializedVm {
                 &chipset_builder,
                 partition.as_ref(),
                 &gm,
-                snp_rmp,
+                snp_rmp_provider.clone(),
             )?
         };
 

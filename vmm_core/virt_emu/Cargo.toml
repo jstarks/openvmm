@@ -24,6 +24,7 @@ required-features = ["perf"]
 [dependencies]
 async-trait.workspace = true
 guestmem.workspace = true
+guid.workspace = true
 memory_range.workspace = true
 virt.workspace = true
 x86_system.workspace = true
@@ -35,6 +36,7 @@ thiserror.workspace = true
 tracing.workspace = true
 pci_core.workspace = true
 pci_resources.workspace = true
+iommu_common.workspace = true
 chipset_device.workspace = true
 mesh.workspace = true
 vm_resource.workspace = true

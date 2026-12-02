@@ -8,9 +8,9 @@ use chipset_device::io::{IoError, IoResult};
 use chipset_device::mmio::MmioIntercept;
 use chipset_device::pci::{ByteEnabledDwordRead, ByteEnabledDwordWrite, PciConfigSpace};
 use chipset_device::poll_device::PollDevice;
-use device_emulators::{ReadWriteRequestType, read_as_u32_chunks, write_as_u32_chunks};
+use device_emulators::read_as_u32_chunks;
 use pal_async::timer::{Instant, PolledTimer};
-use pci_core::capabilities::msix::MsixEmulator;
+use pci_core::capabilities::msi_cap::MsiCapability;
 use pci_core::cfg_space_emu::{BarMemoryKind, ConfigSpaceType0Emulator, DeviceBars};
 use pci_core::spec::hwid::{ClassCode, HardwareIds, ProgrammingInterface, Subclass};
 use pci_resources::{ResolvePciDeviceHandleParams, ResolvedPciDevice};
@@ -38,7 +38,7 @@ pub trait CommandBackend: Send {
     fn reset(&mut self);
 }
 
-#[derive(inspect::Inspect, Default)]
+#[derive(inspect::Inspect)]
 struct Mailbox {
     address: u64,
     #[inspect(hex)]
@@ -46,6 +46,18 @@ struct Mailbox {
     interrupt_enable: u32,
     interrupt_status: u32,
     pending: Option<Command>,
+}
+
+impl Default for Mailbox {
+    fn default() -> Self {
+        Self {
+            address: 0,
+            response: RESPONSE,
+            interrupt_enable: 0,
+            interrupt_status: 0,
+            pending: None,
+        }
+    }
 }
 
 #[derive(inspect::Inspect)]
@@ -58,25 +70,25 @@ struct Command {
 impl Mailbox {
     fn read(&self, offset: u64) -> u32 {
         match offset {
-            0x10580 => self.response,
-            0x105e0 => self.address as u32,
-            0x105e4 => (self.address >> 32) as u32,
-            0x105fc => 1,
-            0x10610 => self.interrupt_enable,
-            0x10614 => self.interrupt_status,
+            0x10980 => self.response,
+            0x109e0 => self.address as u32,
+            0x109e4 => (self.address >> 32) as u32,
+            0x109fc => 1,
+            0x10690 => self.interrupt_enable,
+            0x10694 => self.interrupt_status,
             _ => u32::MAX,
         }
     }
 
     fn write(&mut self, offset: u64, value: u32, backend: &mut dyn CommandBackend) -> bool {
         match offset {
-            0x105e0 => self.address = (self.address & !u64::from(u32::MAX)) | u64::from(value),
-            0x105e4 => {
+            0x109e0 => self.address = (self.address & !u64::from(u32::MAX)) | u64::from(value),
+            0x109e4 => {
                 self.address = (self.address & u64::from(u32::MAX)) | (u64::from(value) << 32)
             }
-            0x10610 => self.interrupt_enable = value & COMPLETE,
-            0x10614 => self.interrupt_status &= !value,
-            0x10580 if value & RESPONSE == 0 && self.pending.is_none() => {
+            0x10690 => self.interrupt_enable = value & COMPLETE,
+            0x10694 => self.interrupt_status &= !value,
+            0x10980 if value & RESPONSE == 0 && self.pending.is_none() => {
                 let command = (value >> 16) & 0x7ff;
                 self.response = value;
                 self.pending = Some(Command {
@@ -113,8 +125,6 @@ struct Psp {
     config: ConfigSpaceType0Emulator,
     mailbox: Mailbox,
     #[inspect(skip)]
-    msix: MsixEmulator,
-    #[inspect(skip)]
     interrupt: Interrupt,
     #[inspect(skip)]
     backend: Box<dyn CommandBackend>,
@@ -132,14 +142,13 @@ pub fn new_device(
     backend: Box<dyn CommandBackend>,
 ) -> ResolvedPciDevice {
     let retry_timer = PolledTimer::new(&input.driver_source.simple());
-    let (msix, capability) = MsixEmulator::new(4, 1, input.dma_target.msi_target());
-    let interrupt = msix.interrupt(0).expect("one MSI-X vector");
+    let capability = MsiCapability::new(0, true, false, input.dma_target.msi_target());
+    let interrupt = capability.interrupt().expect("one MSI vector");
     let regs = input.register_mmio.new_io_region("psp", BAR_SIZE);
-    let table = input.register_mmio.new_io_region("msix", msix.bar_len());
     let config = ConfigSpaceType0Emulator::new(
         HardwareIds {
             vendor_id: 0x1022,
-            device_id: 0x1456,
+            device_id: 0x1486,
             revision_id: 0,
             prog_if: ProgrammingInterface(0),
             sub_class: Subclass(0x80),
@@ -149,14 +158,11 @@ pub fn new_device(
         },
         vec![Box::new(capability)],
         Vec::new(),
-        DeviceBars::new()
-            .bar2(BAR_SIZE, BarMemoryKind::Intercept(regs))
-            .bar4(msix.bar_len(), BarMemoryKind::Intercept(table)),
+        DeviceBars::new().bar32(2, BAR_SIZE as u32, BarMemoryKind::Intercept(regs)),
     );
     Psp {
         config,
         mailbox: Mailbox::default(),
-        msix,
         interrupt,
         backend,
         waker: None,
@@ -221,9 +227,6 @@ impl MmioIntercept for Psp {
             Some((2, offset)) => {
                 read_as_u32_chunks(offset, data, |offset| self.mailbox.read(offset))
             }
-            Some((4, offset)) => {
-                read_as_u32_chunks(offset, data, |offset| self.msix.read_u32(offset))
-            }
             _ => return IoResult::Err(IoError::InvalidRegister),
         }
         IoResult::Ok
@@ -247,15 +250,6 @@ impl MmioIntercept for Psp {
                 {
                     waker.wake_by_ref();
                 }
-            }
-            Some((4, offset)) => {
-                write_as_u32_chunks(offset, data, |offset, ty| match ty {
-                    ReadWriteRequestType::Read => Some(self.msix.read_u32(offset)),
-                    ReadWriteRequestType::Write(value) => {
-                        self.msix.write_u32(offset, value);
-                        None
-                    }
-                });
             }
             _ => return IoResult::Err(IoError::InvalidRegister),
         }
@@ -324,19 +318,19 @@ mod tests {
             ready: false,
             calls: Vec::new(),
         };
-        mailbox.write(0x10610, COMPLETE, &mut backend);
-        mailbox.write(0x105e0, 0x1234, &mut backend);
-        assert!(!mailbox.write(0x10580, (0xa1 << 16) | IOC, &mut backend));
-        assert_eq!(mailbox.read(0x10580) & RESPONSE, 0);
-        assert_eq!(mailbox.read(0x10614), 0);
-        mailbox.write(0x105e0, 0x5678, &mut backend);
-        assert!(!mailbox.write(0x10580, 0xa2 << 16, &mut backend));
+        mailbox.write(0x10690, COMPLETE, &mut backend);
+        mailbox.write(0x109e0, 0x1234, &mut backend);
+        assert!(!mailbox.write(0x10980, (0xa1 << 16) | IOC, &mut backend));
+        assert_eq!(mailbox.read(0x10980) & RESPONSE, 0);
+        assert_eq!(mailbox.read(0x10694), 0);
+        mailbox.write(0x109e0, 0x5678, &mut backend);
+        assert!(!mailbox.write(0x10980, 0xa2 << 16, &mut backend));
         assert!(!mailbox.retry(&mut backend));
         backend.ready = true;
         assert!(mailbox.retry(&mut backend));
         assert_eq!(backend.calls, [(0xa1, 0x1234); 3]);
-        assert_eq!(mailbox.read(0x10580), RESPONSE | (0xa1 << 16));
-        assert_eq!(mailbox.read(0x10614), COMPLETE);
+        assert_eq!(mailbox.read(0x10980), RESPONSE | (0xa1 << 16));
+        assert_eq!(mailbox.read(0x10694), COMPLETE);
         assert!(!mailbox.retry(&mut backend));
         assert_eq!(backend.calls.len(), 3);
     }
@@ -345,16 +339,16 @@ mod tests {
     fn dispatches_command_before_reporting_completion() {
         let mut mailbox = Mailbox::default();
         let mut backend = Backend::default();
-        assert!(!mailbox.write(0x10610, u32::MAX, &mut backend));
-        assert!(!mailbox.write(0x105e0, 0x1234, &mut backend));
-        assert!(!mailbox.write(0x105e4, 0x5678, &mut backend));
-        assert!(mailbox.write(0x10580, (0xa1 << 16) | IOC, &mut backend));
+        assert!(!mailbox.write(0x10690, u32::MAX, &mut backend));
+        assert!(!mailbox.write(0x109e0, 0x1234, &mut backend));
+        assert!(!mailbox.write(0x109e4, 0x5678, &mut backend));
+        assert!(mailbox.write(0x10980, (0xa1 << 16) | IOC, &mut backend));
         assert_eq!(backend.0, [(0xa1, 0x5678_0000_1234)]);
-        assert_eq!(mailbox.read(0x10580), RESPONSE | (0xa1 << 16) | 0x1a);
-        assert_eq!(mailbox.read(0x10614), COMPLETE);
-        assert!(!mailbox.write(0x10580, RESPONSE | IOC, &mut backend));
+        assert_eq!(mailbox.read(0x10980), RESPONSE | (0xa1 << 16) | 0x1a);
+        assert_eq!(mailbox.read(0x10694), COMPLETE);
+        assert!(!mailbox.write(0x10980, RESPONSE | IOC, &mut backend));
         assert_eq!(backend.0.len(), 1);
-        assert!(!mailbox.write(0x10614, COMPLETE, &mut backend));
-        assert_eq!(mailbox.read(0x10614), 0);
+        assert!(!mailbox.write(0x10694, COMPLETE, &mut backend));
+        assert_eq!(mailbox.read(0x10694), 0);
     }
 }

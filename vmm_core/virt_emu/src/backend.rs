@@ -910,7 +910,12 @@ impl virt::X86Partition for EmuPartition {
 }
 impl Partition for EmuPartition {
     fn add_resource_resolvers(&self, resolver: &mut vm_resource::ResourceResolver) {
-        resolver.add_resolver(crate::psp::RmpDomainResolver(self.ram.rmp_domain().clone()));
+        resolver.add_resolver::<crate::psp::RmpDomainKind, _, _, _>(crate::psp::RmpDomainResolver(
+            self.ram.rmp_domain().clone(),
+        ));
+        resolver.add_resolver::<pci_resources::SnpRmpLayoutKind, _, _, _>(
+            crate::psp::RmpDomainResolver(self.ram.rmp_domain().clone()),
+        );
     }
 
     fn initial_vp_state_source(&self) -> InitialVpStateSource {

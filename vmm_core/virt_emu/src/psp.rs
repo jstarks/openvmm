@@ -54,6 +54,7 @@ struct StrudelBackend {
 impl ::psp::CommandBackend for StrudelBackend {
     fn execute(&mut self, command: u32, address: u64) -> Option<u16> {
         let status = self.firmware.execute(command, address, &self.ram).ok()?;
+        tracing::trace!(command, address, status, rmp = ?self.ram.rmp_domain().layout(), "PSP command completed");
         if status != 0 {
             tracing::debug!(command, status, "PSP command rejected");
         }
@@ -91,7 +92,27 @@ pub use pci_resources::{SNP_BOOTSTRAP_RMP_BASE, SNP_BOOTSTRAP_RMP_END, snp_boots
 /// Resolves the Strudel PSP endpoint.
 pub struct PspResolver;
 
+#[derive(Debug)]
 pub(crate) struct RmpDomainResolver(pub RmpDomain);
+
+impl iommu_common::SnpRmpLayout for RmpDomainResolver {
+    fn layout(&self) -> Option<(u64, u64)> {
+        self.0
+            .layout()
+            .map(|layout| (layout.base(), layout.limit() + 1))
+    }
+}
+
+impl vm_resource::ResolveResource<pci_resources::SnpRmpLayoutKind, PlatformResource>
+    for RmpDomainResolver
+{
+    type Output = std::sync::Arc<dyn iommu_common::SnpRmpLayout>;
+    type Error = Infallible;
+
+    fn resolve(&self, _: PlatformResource, _: ()) -> Result<Self::Output, Infallible> {
+        Ok(std::sync::Arc::new(Self(self.0.clone())))
+    }
+}
 
 pub(crate) enum RmpDomainKind {}
 
@@ -167,10 +188,14 @@ impl PspResolver {
         let domain = resolver
             .resolve::<RmpDomainKind, _>(PlatformResource.into_resource(), ())
             .await?;
+        let mut chip_id = [0; 64];
+        for chunk in chip_id.chunks_exact_mut(16) {
+            chunk.copy_from_slice(&<[u8; 16]>::from(guid::Guid::new_random()));
+        }
         Ok(::psp::new_device(
             input,
             Box::new(StrudelBackend {
-                firmware: Firmware::new(rmp),
+                firmware: Firmware::new(rmp).with_chip_id(chip_id),
                 ram: PhysicalMemory(ram, domain),
             }),
         ))
@@ -198,9 +223,13 @@ mod tests {
     #[test]
     fn firmware_and_cpu_leases_share_the_resolved_domain() {
         let partition = crate::native_memory::PartitionMemory::new();
-        let domain = RmpDomainResolver(partition.rmp_domain().clone())
-            .resolve(PlatformResource, ())
-            .unwrap();
+        let resolver = RmpDomainResolver(partition.rmp_domain().clone());
+        let domain = <RmpDomainResolver as ResolveResource<RmpDomainKind, _>>::resolve(
+            &resolver,
+            PlatformResource,
+            (),
+        )
+        .unwrap();
         let firmware = PhysicalMemory(GuestMemory::empty(), domain);
         let lease = partition.access();
         let ram = lease.ram();
@@ -212,6 +241,17 @@ mod tests {
         let next_ram = next_lease.ram();
         let mutation = next_ram.rmp_domain().unwrap().begin_mutation().unwrap();
         assert!(firmware.rmp_domain().begin_mutation().is_none());
+        let layout = RmpLayout::new(0x12000, 0x17fff, 0).unwrap();
+        let provider =
+            <RmpDomainResolver as ResolveResource<pci_resources::SnpRmpLayoutKind, _>>::resolve(
+                &resolver,
+                PlatformResource,
+                (),
+            )
+            .unwrap();
+        assert_eq!(provider.layout(), None);
+        mutation.claim_layout(layout).unwrap();
+        assert_eq!(provider.layout(), Some((0x12000, 0x18000)));
         drop(mutation);
     }
 }

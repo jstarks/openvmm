@@ -29,6 +29,12 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::Weak;
 
+/// Platform-owned RMP geometry, published once when SNP is initialized.
+pub trait SnpRmpLayout: std::fmt::Debug + Send + Sync {
+    /// Inclusive base and exclusive end, or None before configuration.
+    fn layout(&self) -> Option<(u64, u64)>;
+}
+
 /// Trait for IOMMU translation backends.
 ///
 /// Each IOMMU implementation (SMMU, AMD IOMMU, etc.) provides a type that

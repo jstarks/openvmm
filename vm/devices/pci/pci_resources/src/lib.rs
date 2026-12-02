@@ -30,6 +30,17 @@ impl CanResolveTo<PspHostMemory> for PspHostMemoryKind {
     type Input<'a> = ();
 }
 
+/// Resolve the platform's shared immutable SNP RMP geometry.
+pub enum SnpRmpLayoutKind {}
+
+impl vm_resource::ResourceKind for SnpRmpLayoutKind {
+    const NAME: &'static str = "snp_rmp_layout";
+}
+
+impl CanResolveTo<Arc<dyn iommu_common::SnpRmpLayout>> for SnpRmpLayoutKind {
+    type Input<'a> = ();
+}
+
 /// PCI resource ID for the explicitly configured Strudel PSP endpoint.
 pub const STRUDEL_PSP_RESOURCE_ID: &str = "strudel_psp";
 /// PCI resource ID for PSP with the experimental SNP platform bootstrap.

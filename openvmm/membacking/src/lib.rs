@@ -101,6 +101,7 @@ pub use memory_manager::RamBackingRequest;
 pub use memory_manager::RamVisibility;
 pub use memory_manager::RamVisibilityControl;
 pub use memory_manager::SharedMemoryBacking;
+pub use memory_manager::dynamic_ram::{DynamicRamClient, DynamicRamResolver};
 pub use region_manager::DmaMapRequest;
 pub use region_manager::DmaMapperClient;
 pub use region_manager::DmaMapperHandle;

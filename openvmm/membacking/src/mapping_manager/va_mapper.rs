@@ -241,6 +241,7 @@ struct MapperInner {
     /// hot-added ranges populate it like any other mapping.
     mappings: RwLock<RangeMap<u64, MappingProps>>,
     cache_eligibility: RwLock<super::manager::CacheEligibility>,
+    ram_locks: OnceLock<super::ram_locks::RamLocks>,
     /// Whether this mapper receives mappings eagerly (pushed by the
     /// mapping manager) or lazily (on demand via page faults).
     /// Set by the mapping manager task after replay is complete.
@@ -368,6 +369,53 @@ impl MapperTask {
                 }
             };
             match req {
+                MapperRequest::ConfigureRamLocks(rpc) => rpc.handle_sync(|regions| {
+                    self.inner
+                        .ram_locks
+                        .set(super::ram_locks::RamLocks::new(regions))
+                        .expect("RAM lock geometry installed once");
+                }),
+                MapperRequest::PrepareUnplug(rpc) => rpc.handle_sync(|range| {
+                    self.inner
+                        .ram_locks
+                        .get()
+                        .is_none_or(|locks| locks.prepare_unplug(range))
+                }),
+                MapperRequest::AbortUnplug(rpc) => rpc.handle_sync(|range| {
+                    if let Some(locks) = self.inner.ram_locks.get() {
+                        locks.abort_unplug(range);
+                    }
+                }),
+                MapperRequest::RamLockCount(rpc) => rpc.handle_sync(|range| {
+                    self.inner
+                        .ram_locks
+                        .get()
+                        .map_or(0, |locks| locks.count(range))
+                }),
+                MapperRequest::DiscardPrivateRam(rpc) => rpc.handle_failable_sync(|range| {
+                    anyhow::ensure!(!range.is_empty(), "empty private discard range");
+                    anyhow::ensure!(pending.is_none(), "private RAM readers have not drained");
+                    anyhow::ensure!(
+                        self.inner
+                            .ram_locks
+                            .get()
+                            .is_some_and(|locks| locks.can_discard(range)),
+                        "private RAM lock admission is not closed"
+                    );
+                    let mappings = self.inner.mappings.read();
+                    let mut cursor = range.start();
+                    while cursor < range.end() {
+                        let Some((_, end, props)) = mappings.get_entry(&cursor) else {
+                            anyhow::bail!("private discard range is not mapped");
+                        };
+                        anyhow::ensure!(props.private, "discard range is not private RAM");
+                        cursor = range.end().min(*end + 1);
+                    }
+                    self.inner
+                        .mapping
+                        .decommit(range.start() as usize, range.len() as usize)?;
+                    Ok::<_, anyhow::Error>(())
+                }),
                 MapperRequest::Unmap(rpc) => {
                     assert!(
                         pending.is_none(),
@@ -399,6 +447,9 @@ impl MapperTask {
                     {
                         let mut eligibility = self.inner.cache_eligibility.write();
                         eligibility.set(range, eligible);
+                        if let Some(locks) = self.inner.ram_locks.get() {
+                            locks.update(range, &eligibility);
+                        }
                         self.inner.cache_invalidation.invalidate();
                     }
                     if eligible || !self.inner.published.load(Ordering::Acquire) {
@@ -954,6 +1005,7 @@ impl VaMapper {
             waiters: Mutex::new(Some(Vec::new())),
             mappings: RwLock::new(RangeMap::new()),
             cache_eligibility: RwLock::new(super::manager::CacheEligibility::default()),
+            ram_locks: OnceLock::new(),
             eager: AtomicBool::new(eager),
             primary,
             supports_memory_fault_resolution,
@@ -1057,6 +1109,23 @@ impl VaMapper {
 /// SAFETY: the underlying VA mapping is guaranteed to be valid for the lifetime
 /// of this object.
 unsafe impl GuestMemoryAccess for VaMapper {
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        match self.inner.ram_locks.get() {
+            Some(locks) => locks.acquire(gpns),
+            None => Ok(false),
+        }
+    }
+
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.lock_kernel_gpns(gpns)
+    }
+
+    fn unlock_gpns(&self, gpns: &[u64]) {
+        if let Some(locks) = self.inner.ram_locks.get() {
+            locks.release(gpns);
+        }
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         // No one should be using this as a GuestMemoryAccess for remote
         // mappings, but it's convenient to have the same type for both local
@@ -1205,6 +1274,10 @@ unsafe impl GuestMemoryAccess for VaMapper {
     }
 
     fn sharing(&self) -> Option<GuestMemorySharing> {
+        // External consumers cannot yet follow dynamic-RAM plug/lock state.
+        if self.inner.ram_locks.get().is_some() {
+            return None;
+        }
         // Private anonymous memory is committed on fault in the local process
         // and cannot be shared to a remote DMA process, so disable DMA sharing
         // whenever any recorded mapping is private. Derived from the mapping

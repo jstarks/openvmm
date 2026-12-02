@@ -6,6 +6,7 @@
 mod manager;
 mod mappable;
 mod object_cache;
+mod ram_locks;
 mod va_mapper;
 
 pub use manager::MappingBacking;
@@ -14,5 +15,6 @@ pub use manager::MappingManagerClient;
 pub use manager::MappingParams;
 pub use manager::MemoryPolicy;
 pub use mappable::Mappable;
+pub(crate) use ram_locks::RamLockRegion;
 pub use va_mapper::VaMapper;
 pub use va_mapper::VaMapperError;

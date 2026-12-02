@@ -115,3 +115,21 @@ pub enum NonVolatileStoreKind {}
 impl ResourceKind for NonVolatileStoreKind {
     const NAME: &'static str = "nvstore";
 }
+
+/// A resource kind for controlling a manager-owned dynamic RAM window.
+pub enum RamControlHandleKind {}
+
+impl ResourceKind for RamControlHandleKind {
+    const NAME: &'static str = "ram_control";
+}
+
+/// Identifies an independently controlled RAM allocation.
+#[derive(mesh::MeshPayload)]
+pub struct RamControlHandle {
+    /// Allocation ID in the VM's memory configuration.
+    pub id: String,
+}
+
+impl crate::ResourceId<RamControlHandleKind> for RamControlHandle {
+    const ID: &'static str = "allocation";
+}

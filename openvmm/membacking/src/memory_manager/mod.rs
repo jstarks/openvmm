@@ -4,6 +4,7 @@
 //! OpenVMM's memory manager.
 
 mod device_memory;
+pub(crate) mod dynamic_ram;
 
 pub use device_memory::DeviceMemoryMapper;
 
@@ -30,6 +31,7 @@ use std::io;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use thiserror::Error;
+use vmcore::ram_control::RamControl;
 
 /// The OpenVMM memory manager.
 #[derive(Debug, Inspect)]
@@ -60,6 +62,8 @@ pub struct GuestMemoryManager {
     /// enabling on-demand fault resolution via [`VaMapper`]. Recorded here for
     /// lazy-commit gating.
     supports_memory_fault_resolution: bool,
+    #[inspect(skip)]
+    dynamic_ram: Vec<dynamic_ram::DynamicRamClient>,
 }
 
 /// A single RAM backing allocation — one memfd or anonymous region.
@@ -75,6 +79,7 @@ struct RamBacking {
     transparent_hugepages: bool,
     /// Host NUMA node for this backing. `None` means OS default placement.
     host_numa_node: Option<u32>,
+    dynamic_block_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -97,6 +102,9 @@ pub enum PartitionAttachError {
 /// Errors creating a [`GuestMemoryManager`].
 #[derive(Error, Debug)]
 pub enum MemoryBuildError {
+    /// Unsupported dynamic RAM geometry or backing policy.
+    #[error("invalid dynamic RAM configuration")]
+    DynamicRam(#[source] anyhow::Error),
     /// RAM too large.
     #[error("ram size {0} is too large")]
     RamTooLarge(MemorySize),
@@ -213,6 +221,7 @@ pub struct RamBackingRequest {
     hugepage_size: Option<u64>,
     existing_mappable: Option<Mappable>,
     host_numa_node: Option<u32>,
+    dynamic_block_size: Option<u64>,
 }
 
 impl RamBackingRequest {
@@ -230,6 +239,15 @@ impl RamBackingRequest {
             hugepage_size: None,
             existing_mappable: None,
             host_numa_node: None,
+            dynamic_block_size: None,
+        }
+    }
+
+    /// Requests a dedicated, initially unplugged window with shared backing by default.
+    pub fn dynamic(range: MemoryRange, block_size: u64) -> Self {
+        Self {
+            dynamic_block_size: Some(block_size),
+            ..Self::new(vec![range])
         }
     }
 
@@ -419,9 +437,28 @@ impl GuestMemoryBuilder {
     /// private requests use anonymous pages.
     pub async fn build(self, max_addr: u64) -> Result<GuestMemoryManager, MemoryBuildError> {
         let backing_requests = self.backing_requests;
+        let mut dynamic_states = Vec::new();
 
         // Validate per-request constraints.
         for req in &backing_requests {
+            if let Some(block_size) = req.dynamic_block_size {
+                if !cfg!(target_os = "linux")
+                    || req.ranges.len() != 1
+                    || req.hugepages
+                    || req.prefetch
+                    || req.existing_mappable.is_some()
+                    || self.vtl0_alias_map.is_some()
+                    || self.pin_mappings
+                {
+                    return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                        "dynamic RAM requires one Linux unprefetched range without hugepages, aliases, pins or existing backing"
+                    )));
+                }
+                dynamic_states.push(
+                    dynamic_ram::RegionState::new(req.ranges[0], block_size)
+                        .map_err(MemoryBuildError::DynamicRam)?,
+                );
+            }
             if req.private_memory && self.x86_legacy_support {
                 return Err(MemoryBuildError::PrivateMemoryWithLegacy);
             }
@@ -489,6 +526,7 @@ impl GuestMemoryBuilder {
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
+                    dynamic_block_size: req.dynamic_block_size,
                 });
                 continue;
             }
@@ -551,6 +589,7 @@ impl GuestMemoryBuilder {
                 // backings are already huge, so suppress THP there.
                 transparent_hugepages: req.transparent_hugepages && !req.hugepages,
                 host_numa_node: req.host_numa_node,
+                dynamic_block_size: req.dynamic_block_size,
             });
         }
 
@@ -580,6 +619,43 @@ impl GuestMemoryBuilder {
         .map_err(MemoryBuildError::VaMapper)?;
 
         let region_manager = RegionManager::new(&spawner, mapping_manager.client().clone());
+        let dynamic_states = dynamic_ram::regions(dynamic_states);
+        if backings
+            .iter()
+            .any(|backing| backing.dynamic_block_size.is_some())
+        {
+            region_manager
+                .client()
+                .prohibit_dma()
+                .await
+                .map_err(MemoryBuildError::DynamicRam)?;
+            mapping_manager
+                .client()
+                .configure_ram_locks(
+                    backings
+                        .iter()
+                        .filter_map(|backing| {
+                            backing.dynamic_block_size.map(|block_size| {
+                                crate::mapping_manager::RamLockRegion {
+                                    range: backing.ranges[0],
+                                    block_size,
+                                }
+                            })
+                        })
+                        .collect(),
+                )
+                .await
+                .map_err(MemoryBuildError::DynamicRam)?;
+            for backing in &backings {
+                if backing.dynamic_block_size.is_some() {
+                    mapping_manager
+                        .client()
+                        .set_cache_eligibility(backing.ranges[0], false)
+                        .await
+                        .map_err(MemoryBuildError::DynamicRam)?;
+                }
+            }
+        }
 
         // Build RAM regions from each backing's ranges.
         let mut ram_regions = Vec::new();
@@ -668,6 +744,25 @@ impl GuestMemoryBuilder {
             }
         }
 
+        let dynamic_ram = backings
+            .iter()
+            .filter(|backing| backing.dynamic_block_size.is_some())
+            .enumerate()
+            .map(|(index, backing)| {
+                dynamic_ram::start(
+                    &spawner,
+                    dynamic_states.clone(),
+                    index,
+                    backing
+                        .mappable
+                        .as_ref()
+                        .map_or(dynamic_ram::DynamicBacking::Private, |mappable| {
+                            dynamic_ram::DynamicBacking::Shared(mappable.clone())
+                        }),
+                    mapping_manager.client().clone(),
+                )
+            })
+            .collect();
         let gm = GuestMemoryManager {
             guest_ram: backings,
             _thread: thread,
@@ -678,6 +773,7 @@ impl GuestMemoryBuilder {
             vtl0_alias_map_offset,
             pin_mappings: self.pin_mappings,
             supports_memory_fault_resolution: self.supports_memory_fault_resolution,
+            dynamic_ram,
         };
         Ok(gm)
     }
@@ -729,6 +825,36 @@ const RAM_PRIORITY: u8 = 255;
 const DEVICE_PRIORITY: u8 = 0;
 
 impl GuestMemoryManager {
+    /// Capabilities for dynamic windows, in backing-request order.
+    pub fn dynamic_ram(&self) -> &[dynamic_ram::DynamicRamClient] {
+        &self.dynamic_ram
+    }
+
+    /// Resets dynamic RAM after devices have stopped and released page locks.
+    ///
+    /// Ordinary boot RAM is untouched. A live lock prevents reclaim.
+    pub async fn reset_dynamic_ram(&self) -> Result<(), vmcore::ram_control::RamError> {
+        for control in &self.dynamic_ram {
+            control.unplug_all().await?;
+        }
+        Ok(())
+    }
+
+    /// Changes direct-cache eligibility while retaining the backing mappings.
+    ///
+    /// Revocation waits for admitted GuestMemory readers before returning.
+    /// Ordinary accesses remain possible; this does not change VA permissions.
+    pub async fn set_cache_eligibility(
+        &self,
+        range: MemoryRange,
+        eligible: bool,
+    ) -> anyhow::Result<()> {
+        self.mapping_manager
+            .client()
+            .set_cache_eligibility(range, eligible)
+            .await
+    }
+
     /// Returns an object to access guest memory.
     pub fn client(&self) -> GuestMemoryClient {
         GuestMemoryClient {
@@ -779,7 +905,7 @@ impl GuestMemoryManager {
     /// configurations cannot be restarted.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
         // Require exactly one backing, and it must be file-backed.
-        if self.guest_ram.len() != 1 {
+        if self.guest_ram.len() != 1 || !self.dynamic_ram.is_empty() {
             return None;
         }
         Some(SharedMemoryBacking {

@@ -10,6 +10,7 @@ rust-version.workspace = true
 hvdef.workspace = true
 guestmem.workspace = true
 vmcore.workspace = true
+vm_resource.workspace = true
 virt.workspace = true
 memory_range = { workspace = true, features = ["mesh"] }
 
@@ -20,6 +21,7 @@ pal_async.workspace = true
 sparse_mmap.workspace = true
 
 anyhow.workspace = true
+async-trait.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
@@ -35,3 +37,7 @@ windows-sys = { workspace = true, features = [
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+guestmem_core.workspace = true
+test_with_tracing.workspace = true

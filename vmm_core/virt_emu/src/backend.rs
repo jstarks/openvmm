@@ -1011,12 +1011,28 @@ impl EmuProcessorBinder {
 
 impl inspect::InspectMut for EmuProcessor<'_> {
     fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        req.respond()
+        let mut response = req.respond();
+        response
             .field(
                 "initialized",
                 matches!(self.state.cpu, CpuLifecycle::Ready(_)),
             )
             .field("io_active", self.state.io_active);
+        response
+            .field("vm_time_100ns", self.clock.now().as_100ns())
+            .field(
+                "timer_fired",
+                self.state.timer.fired.load(Ordering::Acquire),
+            );
+        if let CpuLifecycle::Ready(core) = &self.state.cpu {
+            response
+                .field("cpu_state", inspect::AsDebug(core.state()))
+                .field("halted", core.halted())
+                .field("pending_interrupt", core.pending())
+                .field("interrupt_shadow", core.shadow())
+                .field("next_timer_100ns", core.next_timer())
+                .field("lapic", inspect::AsDebug(core.lapic()));
+        }
     }
 }
 

@@ -61,6 +61,27 @@ impl ::psp::CommandBackend for StrudelBackend {
         Some(status)
     }
 
+    fn poll_ring(&mut self, control: u32, tail: u32) -> Option<::psp::RingProgress> {
+        let Some(progress) = self.firmware.poll_ring(control, tail, &self.ram).ok()? else {
+            tracing::error!("PSP transport polled an unconfigured firmware ring");
+            return Some(::psp::RingProgress {
+                control: (1 << 31) | 0x1f,
+                head: 0,
+                in_ring_mode: false,
+                interrupt: true,
+                pending: false,
+            });
+        };
+        tracing::trace!(control, tail, ?progress, "PSP ring progress");
+        Some(::psp::RingProgress {
+            control: progress.control,
+            head: progress.head,
+            in_ring_mode: progress.in_ring_mode,
+            interrupt: progress.interrupt,
+            pending: progress.pending,
+        })
+    }
+
     fn reset(&mut self) {
         if !self.firmware.reset() {
             tracelimit::warn_ratelimited!("PSP reset retained active SNP firmware state");

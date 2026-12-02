@@ -24,6 +24,24 @@ const BAR_SIZE: u64 = 0x20000;
 const RESPONSE: u32 = 1 << 31;
 const IOC: u32 = 1;
 const COMPLETE: u32 = 1 << 1;
+const RING_BUFFER: u32 = 0xf;
+// Security reporting is valid; hardware fuses, debug locks and protection
+// mechanisms are all absent from this functional software device.
+const FEATURES: u32 = 1 | (1 << 7);
+
+/// Register state after the backend has published ring completion memory.
+pub struct RingProgress {
+    /// Command/response register, interpreted as ring control while active.
+    pub control: u32,
+    /// Firmware-owned queue heads, running flags and interrupt causes.
+    pub head: u32,
+    /// Whether subsequent accesses still use the ring register protocol.
+    pub in_ring_mode: bool,
+    /// Generate a completion interrupt, subject to the device's interrupt mask.
+    pub interrupt: bool,
+    /// Schedule another bounded poll without requiring a new doorbell.
+    pub pending: bool,
+}
 
 /// Executes PSP commands for this VM. The backend owns address validation,
 /// memory access, and command state; the device owns registers and interrupts.
@@ -33,6 +51,12 @@ pub trait CommandBackend: Send {
     /// backend must not pass guest addresses or commands directly to the PSP.
     /// `None` retains the request for retry, without publishing completion.
     fn execute(&mut self, command: u32, address: u64) -> Option<u16>;
+
+    /// Process bounded ring work, or retry on contention. A backend accepting
+    /// RING_BUFFER must implement this and publish DMA status before its result.
+    fn poll_ring(&mut self, _control: u32, _tail: u32) -> Option<RingProgress> {
+        None
+    }
 
     /// Reset this VM's command state, not the physical platform.
     fn reset(&mut self);
@@ -46,6 +70,8 @@ struct Mailbox {
     interrupt_enable: u32,
     interrupt_status: u32,
     pending: Option<Command>,
+    ring: bool,
+    ring_pending: bool,
 }
 
 impl Default for Mailbox {
@@ -56,6 +82,8 @@ impl Default for Mailbox {
             interrupt_enable: 0,
             interrupt_status: 0,
             pending: None,
+            ring: false,
+            ring_pending: false,
         }
     }
 }
@@ -65,6 +93,7 @@ struct Command {
     id: u32,
     address: u64,
     ioc: bool,
+    status: Option<u16>,
 }
 
 impl Mailbox {
@@ -73,7 +102,7 @@ impl Mailbox {
             0x10980 => self.response,
             0x109e0 => self.address as u32,
             0x109e4 => (self.address >> 32) as u32,
-            0x109fc => 1,
+            0x109fc => FEATURES,
             0x10690 => self.interrupt_enable,
             0x10694 => self.interrupt_status,
             _ => u32::MAX,
@@ -82,12 +111,24 @@ impl Mailbox {
 
     fn write(&mut self, offset: u64, value: u32, backend: &mut dyn CommandBackend) -> bool {
         match offset {
-            0x109e0 => self.address = (self.address & !u64::from(u32::MAX)) | u64::from(value),
-            0x109e4 => {
-                self.address = (self.address & u64::from(u32::MAX)) | (u64::from(value) << 32)
+            0x109e0 if !self.ring => {
+                self.address = (self.address & !u64::from(u32::MAX)) | u64::from(value)
             }
-            0x10690 => self.interrupt_enable = value & COMPLETE,
+            0x109e4 => {
+                // Publishing a tail does not restart an idle firmware queue.
+                let value = if self.ring { value & 0x00ff00ff } else { value };
+                self.address = (self.address & u64::from(u32::MAX)) | (u64::from(value) << 32);
+            }
+            0x10690 => {
+                let previous = self.interrupt_enable;
+                self.interrupt_enable = value & COMPLETE;
+                return previous == 0 && self.interrupt_enable & self.interrupt_status != 0;
+            }
             0x10694 => self.interrupt_status &= !value,
+            0x10980 if self.ring => {
+                self.response = value & 0xe0000303;
+                return self.poll_ring(backend);
+            }
             0x10980 if value & RESPONSE == 0 && self.pending.is_none() => {
                 let command = (value >> 16) & 0x7ff;
                 self.response = value;
@@ -95,6 +136,7 @@ impl Mailbox {
                     id: command,
                     address: self.address,
                     ioc: value & IOC != 0,
+                    status: None,
                 });
                 return self.retry(backend);
             }
@@ -104,19 +146,57 @@ impl Mailbox {
     }
 
     fn retry(&mut self, backend: &mut dyn CommandBackend) -> bool {
-        let Some(command) = &self.pending else {
+        let Some(command) = &mut self.pending else {
             return false;
         };
-        let Some(status) = backend.execute(command.id, command.address) else {
-            return false;
+        let status = match command.status {
+            Some(status) => status,
+            None => {
+                let Some(status) = backend.execute(command.id, command.address) else {
+                    return false;
+                };
+                command.status = Some(status);
+                status
+            }
         };
         self.response = RESPONSE | (command.id << 16) | u32::from(status);
         let ioc = command.ioc;
+        let mut interrupt = ioc;
+        if command.id == RING_BUFFER && status == 0 {
+            let Some(progress) = backend.poll_ring(self.response, 0) else {
+                self.response &= !RESPONSE;
+                return false;
+            };
+            self.response = progress.control;
+            self.address = u64::from(progress.head);
+            self.ring = progress.in_ring_mode;
+            self.ring_pending = progress.pending;
+            interrupt |= progress.interrupt;
+        }
         self.pending = None;
-        if ioc {
+        if interrupt {
             self.interrupt_status |= COMPLETE;
         }
-        ioc && self.interrupt_enable & COMPLETE != 0
+        interrupt && self.interrupt_enable & COMPLETE != 0
+    }
+
+    fn poll_ring(&mut self, backend: &mut dyn CommandBackend) -> bool {
+        let Some(progress) = backend.poll_ring(self.response, (self.address >> 32) as u32) else {
+            self.ring_pending = true;
+            return false;
+        };
+        self.response = progress.control;
+        self.address = (self.address & !u64::from(u32::MAX)) | u64::from(progress.head);
+        self.ring = progress.in_ring_mode;
+        self.ring_pending = progress.pending;
+        if progress.interrupt {
+            self.interrupt_status |= COMPLETE;
+        }
+        progress.interrupt && self.interrupt_enable & COMPLETE != 0
+    }
+
+    fn needs_poll(&self) -> bool {
+        self.pending.is_some() || self.ring_pending
     }
 }
 
@@ -189,7 +269,7 @@ impl ChipsetDevice for Psp {
 impl PollDevice for Psp {
     fn poll_device(&mut self, cx: &mut Context<'_>) {
         self.waker = Some(cx.waker().clone());
-        if self.mailbox.pending.is_none() {
+        if !self.mailbox.needs_poll() {
             return;
         }
         if let Some(deadline) = self.retry_at
@@ -198,10 +278,15 @@ impl PollDevice for Psp {
             return;
         }
         self.retry_at = None;
-        if self.mailbox.retry(self.backend.as_mut()) {
+        let interrupt = if self.mailbox.pending.is_some() {
+            self.mailbox.retry(self.backend.as_mut())
+        } else {
+            self.mailbox.poll_ring(self.backend.as_mut())
+        };
+        if interrupt {
             self.interrupt.deliver();
         }
-        if self.mailbox.pending.is_some() {
+        if self.mailbox.needs_poll() {
             let deadline = Instant::now().saturating_add(Duration::from_millis(1));
             self.retry_at = Some(deadline);
             if self.retry_timer.poll_until(cx, deadline).is_ready() {
@@ -245,7 +330,7 @@ impl MmioIntercept for Psp {
                 ) {
                     self.interrupt.deliver();
                 }
-                if self.mailbox.pending.is_some()
+                if self.mailbox.needs_poll()
                     && let Some(waker) = &self.waker
                 {
                     waker.wake_by_ref();
@@ -333,6 +418,82 @@ mod tests {
         assert_eq!(mailbox.read(0x10694), COMPLETE);
         assert!(!mailbox.retry(&mut backend));
         assert_eq!(backend.calls.len(), 3);
+    }
+
+    #[test]
+    fn ring_initialization_retries_publication_then_updates_heads_before_interrupts() {
+        struct RingBackend {
+            ready: bool,
+            commands: Vec<(u32, u64)>,
+            head: u32,
+            completion_published: bool,
+            polls: usize,
+        }
+        impl CommandBackend for RingBackend {
+            fn execute(&mut self, command: u32, address: u64) -> Option<u16> {
+                self.commands.push((command, address));
+                Some(0)
+            }
+            fn poll_ring(&mut self, control: u32, tail: u32) -> Option<RingProgress> {
+                self.polls += 1;
+                if !self.ready {
+                    return None;
+                }
+                let active = control & (1 << 30) != 0;
+                let completed = active && tail & 0xff != self.head & 0xff;
+                if completed {
+                    self.completion_published = true;
+                    self.head = (self.head & !0xff) | (tail & 0xff);
+                }
+                let leaving = control == RESPONSE;
+                Some(RingProgress {
+                    control: if leaving { RESPONSE | 0x1f } else { control },
+                    head: self.head,
+                    in_ring_mode: !leaving,
+                    interrupt: completed,
+                    pending: false,
+                })
+            }
+            fn reset(&mut self) {}
+        }
+        let mut backend = RingBackend {
+            ready: false,
+            commands: Vec::new(),
+            head: (1 << 11) | (1 << 27),
+            completion_published: false,
+            polls: 0,
+        };
+        let mut mailbox = Mailbox::default();
+        mailbox.write(0x109e0, 0x1234, &mut backend);
+        assert!(!mailbox.write(0x10980, RING_BUFFER << 16, &mut backend));
+        assert_eq!(mailbox.read(0x10980) & RESPONSE, 0);
+        assert!(mailbox.needs_poll());
+        backend.ready = true;
+        assert!(!mailbox.retry(&mut backend));
+        assert_eq!(backend.commands, [(RING_BUFFER, 0x1234)]);
+        assert_eq!(mailbox.read(0x109e0), (1 << 11) | (1 << 27));
+        assert_eq!(mailbox.read(0x109e4), 0);
+        assert!(!mailbox.needs_poll());
+        assert!(!mailbox.write(0x10980, 0xc0000000, &mut backend));
+        mailbox.write(0x109e0, u32::MAX, &mut backend);
+        assert_eq!(mailbox.read(0x109e0), (1 << 11) | (1 << 27));
+        assert!(!mailbox.write(0x109e4, 0xff000001, &mut backend));
+        assert!(!backend.completion_published);
+        assert_eq!(mailbox.read(0x109e0), (1 << 11) | (1 << 27));
+        assert!(!mailbox.write(0x10980, 0xc0000000, &mut backend));
+        assert!(backend.completion_published);
+        assert_eq!(mailbox.read(0x109e0) & 0xff, 1);
+        assert_eq!(mailbox.read(0x109e4), 1);
+        assert_eq!(mailbox.read(0x10694), COMPLETE);
+        assert!(mailbox.write(0x10690, COMPLETE, &mut backend));
+        let polls = backend.polls;
+        assert!(!mailbox.write(0x10694, COMPLETE, &mut backend));
+        assert_eq!(backend.polls, polls);
+        assert_eq!(mailbox.read(0x10694), 0);
+        assert!(!mailbox.write(0x10980, RESPONSE, &mut backend));
+        assert!(!mailbox.ring);
+        mailbox.write(0x109e0, 0x5678, &mut backend);
+        assert_eq!(mailbox.read(0x109e0), 0x5678);
     }
 
     #[test]

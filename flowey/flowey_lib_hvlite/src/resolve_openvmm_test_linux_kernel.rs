@@ -122,6 +122,8 @@ flowey_config! {
             (OpenvmmTestKernelFile, CommonArch, LinuxTestKernelVersion),
             ConfigVar<PathBuf>,
         >,
+        /// Override the default direct-boot kernel for each architecture.
+        pub local_kernels: BTreeMap<CommonArch, ConfigVar<PathBuf>>,
         /// Use locally downloaded openvmm-test-linux contents, keyed by
         /// (architecture, kernel version)
         pub local_paths: BTreeMap<(CommonArch, LinuxTestKernelVersion), ConfigVar<PathBuf>>,
@@ -159,8 +161,24 @@ impl FlowNodeWithConfig for Node {
         let Config {
             version,
             local_paths,
-            local_files,
+            mut local_files,
+            local_kernels,
         } = config;
+        for (arch, kernel) in local_kernels {
+            anyhow::ensure!(
+                local_files
+                    .insert(
+                        (
+                            OpenvmmTestKernelFile::Kernel,
+                            arch,
+                            DEFAULT_LINUX_TEST_KERNEL_VERSION,
+                        ),
+                        kernel,
+                    )
+                    .is_none(),
+                "default Linux test kernel for {arch:?} overridden twice"
+            );
+        }
         let mut deps: BTreeMap<
             (OpenvmmTestKernelFile, CommonArch, LinuxTestKernelVersion),
             Vec<WriteVar<PathBuf>>,
@@ -322,6 +340,27 @@ impl FlowNodeWithConfig for Node {
             }
         });
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
+
+    #[test]
+    fn local_kernel_override_serializes() -> anyhow::Result<()> {
+        let config = Config {
+            local_kernels: BTreeMap::from([(
+                CommonArch::X86_64,
+                ConfigVar(ReadVar::from_static(PathBuf::from("custom-vmlinux"))),
+            )]),
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&config)?;
+        let decoded: Config = serde_json::from_value(serialized)?;
+        assert_eq!(decoded.local_kernels, config.local_kernels);
         Ok(())
     }
 }

@@ -100,6 +100,9 @@ pub struct VmmTestsRunCli {
     /// Optional: custom kernel image
     #[clap(long)]
     custom_kernel: Option<PathBuf>,
+    /// Override the standard Linux direct-boot guest kernel (vmlinux or Image).
+    #[clap(long)]
+    custom_vtl0_kernel: Option<PathBuf>,
     /// Override the pinned mshv root bzImage, independent of the child's kernel.
     #[clap(long)]
     mshv_kernel: Option<PathBuf>,
@@ -222,6 +225,7 @@ impl IntoPipeline for VmmTestsRunCli {
             no_lazy_fetch,
             custom_kernel_modules,
             custom_kernel,
+            custom_vtl0_kernel,
             mshv_kernel,
             mshv_boot_artifacts,
             custom_uefi_firmware,
@@ -473,6 +477,20 @@ impl IntoPipeline for VmmTestsRunCli {
         );
 
         job = job.dep_on(|_| flowey_lib_hvlite::_jobs::cfg_versions::Request::Init);
+        if let Some(path) = custom_vtl0_kernel {
+            anyhow::ensure!(
+                path.is_file(),
+                "Linux direct-boot kernel is not a file: {}",
+                path.display()
+            );
+            let path = std::path::absolute(path)?;
+            job = job.dep_on(move |_| {
+                flowey_lib_hvlite::_jobs::cfg_versions::Request::LocalTestKernel(
+                    target_architecture,
+                    ReadVar::from_static(path),
+                )
+            });
+        }
         if let Some(path) = mshv_boot_artifacts {
             anyhow::ensure!(
                 path.is_dir(),

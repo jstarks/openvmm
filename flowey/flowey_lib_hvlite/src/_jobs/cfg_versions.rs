@@ -32,7 +32,7 @@ pub const NODEJS: &str = "24.x";
 // None disables hcl-dev builds and tests; Some(version) enables them.
 pub const OPENHCL_KERNEL_DEV_VERSION: Option<&str> = None;
 pub const OPENHCL_KERNEL_STABLE_VERSION: &str = "6.18.37.7";
-pub const OPENVMM_DEPS: &str = "0.3.0-185";
+pub const OPENVMM_DEPS: &str = "0.3.0-198";
 pub const PROTOC: &str = "27.1";
 
 flowey_request! {
@@ -51,6 +51,8 @@ flowey_request! {
         },
         /// Override UEFI mu_msvm with a local MSVM.fd path for this architecture
         LocalUefi(CommonArch, ReadVar<PathBuf>),
+        /// Override the standard Linux direct-boot guest kernel.
+        LocalTestKernel(CommonArch, ReadVar<PathBuf>),
         /// Temporary mshv root bzImage override, separate from child kernels.
         LocalMshvKernel(ReadVar<PathBuf>),
         /// Use extracted MSHV payloads instead of Linux RPM acquisition.
@@ -94,6 +96,7 @@ impl FlowNode for Node {
         let mut local_protoc: Option<ReadVar<PathBuf>> = None;
         let mut local_kernel: BTreeMap<CommonArch, (ReadVar<PathBuf>, ReadVar<PathBuf>)> = BTreeMap::new();
         let mut local_uefi: BTreeMap<CommonArch, ReadVar<PathBuf>> = BTreeMap::new();
+        let mut local_test_kernel = BTreeMap::new();
         let mut local_mshv_kernel = None;
         let mut local_mshv_boot_artifacts = None;
 
@@ -137,6 +140,13 @@ impl FlowNode for Node {
                 }
                 Request::LocalMshvKernel(path) => {
                     anyhow::ensure!(local_mshv_kernel.replace(path).is_none(), "mshv kernel override specified more than once");
+                }
+                Request::LocalTestKernel(arch, path) => {
+                    anyhow::ensure!(
+                        local_test_kernel.insert(arch, path).is_none(),
+                        "Linux direct-boot kernel for {:?} specified more than once",
+                        arch
+                    );
                 }
                 Request::LocalMshvBootArtifacts(path) => {
                     anyhow::ensure!(local_mshv_boot_artifacts.replace(path).is_none(), "MSHV boot artifact override specified more than once");
@@ -247,6 +257,7 @@ impl FlowNode for Node {
                 })
                 .into_iter()
                 .collect(),
+            local_kernels: local_test_kernel.into_iter().map(|(arch, path)| (arch, ConfigVar(path))).collect(),
             ..Default::default()
         });
         ctx.config(crate::resolve_openvmm_test_initrd::Config {

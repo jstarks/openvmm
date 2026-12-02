@@ -905,9 +905,7 @@ struct LoadedVmInner {
     chipset_cfg: BaseChipsetManifest,
     chipset_capabilities: VmChipsetCapabilities,
     dt_uarts: Vec<UartId>,
-    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
     virtio_mmio_region: MemoryRange,
-    #[cfg_attr(not(guest_arch = "x86_64"), expect(dead_code))]
     virtio_mmio_irq: u32,
     /// Resolved chipset MMIO ranges.
     chipset_mmio: ChipsetMmioRanges,
@@ -3473,7 +3471,12 @@ impl LoadedVmInner {
                                 self.vmbus_server.is_some(),
                                 &self.chipset_mmio,
                                 self.hypervisor_cfg.with_hv,
-                            )
+                            );
+                            add_virtio_mmio_to_dsdt(
+                                dsdt,
+                                self.virtio_mmio_region,
+                                32 + self.virtio_mmio_irq,
+                            );
                         })
                     })
                 } else {
@@ -4512,21 +4515,7 @@ fn add_devices_to_dsdt_x64(
         }
     }
 
-    // Virtio-mmio devices are allocated as a contiguous region by the memory
-    // layout resolver. Each 4 KiB slot is a separate device.
-    for i in 0..virtio_mmio_region.page_count_4k() {
-        let slot_base = virtio_mmio_region.start() + i * HV_PAGE_SIZE;
-        let mut device = dsdt::Device::new(format!("\\_SB.VI{i:02}").as_bytes());
-        device.add_object(&dsdt::NamedString::new(b"_HID", b"LNRO0005"));
-        device.add_object(&dsdt::NamedInteger::new(b"_UID", i));
-        let mut crs = dsdt::CurrentResourceSettings::new();
-        crs.add_resource(&dsdt::QwordMemory::new(slot_base, HV_PAGE_SIZE));
-        let mut intr = dsdt::Interrupt::new(virtio_mmio_irq);
-        intr.is_edge_triggered = false;
-        crs.add_resource(&intr);
-        device.add_object(&crs);
-        dsdt.add_object(&device);
-    }
+    add_virtio_mmio_to_dsdt(dsdt, virtio_mmio_region, virtio_mmio_irq);
 
     // The chipset MMIO module or PCI bus describes the chipset low/high
     // MMIO regions to the guest. Either range may be empty (e.g. when
@@ -4545,6 +4534,22 @@ fn add_devices_to_dsdt_x64(
         );
     }
     dsdt.add_rtc();
+}
+
+fn add_virtio_mmio_to_dsdt(dsdt: &mut dsdt::Dsdt, region: MemoryRange, gsiv: u32) {
+    for i in 0..region.page_count_4k() {
+        let slot_base = region.start() + i * HV_PAGE_SIZE;
+        let mut device = dsdt::Device::new(format!("\\_SB.VI{i:02}").as_bytes());
+        device.add_object(&dsdt::NamedString::new(b"_HID", b"LNRO0005"));
+        device.add_object(&dsdt::NamedInteger::new(b"_UID", i));
+        let mut crs = dsdt::CurrentResourceSettings::new();
+        crs.add_resource(&dsdt::QwordMemory::new(slot_base, HV_PAGE_SIZE));
+        let mut intr = dsdt::Interrupt::new(gsiv);
+        intr.is_edge_triggered = false;
+        crs.add_resource(&intr);
+        device.add_object(&crs);
+        dsdt.add_object(&device);
+    }
 }
 
 #[cfg(guest_arch = "aarch64")]

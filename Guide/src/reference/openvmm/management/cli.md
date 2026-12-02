@@ -74,8 +74,11 @@ describes the source definitions.
   Dynamic allocations reserve capacity rather than contributing boot RAM and
   must be referenced by a virtio-mem device. Their supported backing modes are
   narrower than boot RAM: currently Linux ordinary shared or private anonymous
-  memory, optional THP and host NUMA binding, without file backing, prefetch or
-  explicit hugepages. Private RAM retains the single-mapper restriction.
+  memory with optional THP, or shared hugetlb backing, with host NUMA binding.
+  Dynamic file backing and prefetch are unsupported. Private RAM retains the
+  single-mapper restriction. Dynamic hugetlb allocates on PLUG, not for the
+  whole capacity; allocation pressure returns BUSY after partial-allocation
+  cleanup. A suitable host hugepage pool is required.
   Explicit backing files do not enable the legacy single-file snapshot API.
 
   ```bash
@@ -92,12 +95,14 @@ describes the source definitions.
   `--virtio-mem capacity=<SIZE>[,requested=<SIZE>,bus=mmio|pci]` shorthand adds a
   dedicated memory-hotplug window on Linux. Capacity must be a nonzero multiple
   of 128 MiB; the initial requested size defaults to zero and must be a multiple
-  of 2 MiB within capacity. The transport defaults to MMIO. `--memory` still
+  of the device block size within capacity. Blocks are 2 MiB, enlarged to the
+  backing hugepage size when larger; capacity must also align to that size.
+  The transport defaults to MMIO. `--memory` still
   configures ordinary boot RAM, independently of this capacity. Requires a
   Linux guest with virtio-mem/memory-hotplug support. Multi-node virtio-mem
   requires ACPI Linux direct boot or UEFI and advertises the allocation's
   ACPI proximity domain, including nodes with no boot RAM or CPUs.
-  Boot RAM has its own backing policy. Isolation/VTL2, dynamic explicit hugepages, assigned
+  Boot RAM has its own backing policy. Isolation/VTL2, assigned
   devices, external vhost-user sharing, snapshots, and servicing are unsupported.
   Resize at runtime through the existing inspection interface by updating the
   device's `device/worker/requested_size` field in bytes.

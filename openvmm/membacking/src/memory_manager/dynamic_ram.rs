@@ -77,6 +77,64 @@ type Regions = Arc<Mutex<Vec<RegionState>>>;
 pub(crate) enum DynamicBacking {
     Shared(Mappable),
     Private,
+    Hugetlb {
+        mappable: Mappable,
+        numa_node: Option<u32>,
+    },
+}
+
+impl DynamicBacking {
+    async fn prepare(&self, offset: u64, len: u64) -> Result<(), RamError> {
+        let Self::Hugetlb {
+            mappable,
+            numa_node,
+        } = self
+        else {
+            return Ok(());
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let file = mappable.clone();
+            let node = *numa_node;
+            let allocated = blocking::unblock(move || {
+                sparse_mmap::allocate_shared_memory_hugetlb_range(&file, offset, len, node)
+            })
+            .await;
+            match allocated {
+                Ok(()) => Ok(()),
+                Err(sparse_mmap::HugepageAllocationError::Setup(error)) => Err(RamError::Failed(
+                    format!("hugetlb allocation setup failed: {error}"),
+                )),
+                Err(sparse_mmap::HugepageAllocationError::Allocation(error)) => {
+                    mappable.discard(offset, len).map_err(|cleanup| {
+                        RamError::Failed(format!(
+                            "hugetlb allocation failed: {error}; rollback failed: {cleanup}"
+                        ))
+                    })?;
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::OutOfMemory
+                            | std::io::ErrorKind::StorageFull
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                    ) {
+                        Err(RamError::Busy)
+                    } else {
+                        Err(RamError::Failed(format!(
+                            "hugetlb allocation failed: {error}"
+                        )))
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (mappable, numa_node, offset, len);
+            Err(RamError::Failed(
+                "dynamic hugetlb backing requires Linux".into(),
+            ))
+        }
+    }
 }
 
 /// Starts a serialized memory-control service.
@@ -240,10 +298,14 @@ impl DynamicRam {
         };
         let range = MemoryRange::new(address..address + len);
         let revoke = if plug {
-            self.mappings
-                .set_cache_eligibility(range, true)
-                .await
-                .map_err(|error| RamError::Failed(error.to_string()))
+            match self.backing.prepare(offset, len).await {
+                Ok(()) => self
+                    .mappings
+                    .set_cache_eligibility(range, true)
+                    .await
+                    .map_err(|error| RamError::Failed(error.to_string())),
+                Err(error) => Err(error),
+            }
         } else {
             self.mappings.revoke_dynamic_ram(range).await
         };
@@ -261,7 +323,7 @@ impl DynamicRam {
         }
         if !plug {
             let discard = match &self.backing {
-                DynamicBacking::Shared(mappable) => {
+                DynamicBacking::Shared(mappable) | DynamicBacking::Hugetlb { mappable, .. } => {
                     mappable.discard(offset, len).map_err(anyhow::Error::from)
                 }
                 DynamicBacking::Private => self.mappings.discard_private_ram(range).await,
@@ -303,6 +365,118 @@ mod tests {
 
     const BLOCK: u64 = 2 * 1024 * 1024;
     const BASE: u64 = BLOCK;
+
+    async fn build_hugetlb(
+        base: u64,
+        capacity: u64,
+        page: u64,
+        node: Option<u32>,
+    ) -> (GuestMemoryManager, GuestMemory, DynamicRamClient, File) {
+        let manager = GuestMemoryBuilder::new()
+            .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..BLOCK)]))
+            .add_backing(
+                RamBackingRequest::dynamic(MemoryRange::new(base..base + capacity), page)
+                    .hugepages(Some(page))
+                    .host_numa_node(node),
+            )
+            .build(base + capacity)
+            .await
+            .unwrap();
+        let memory = manager.client().guest_memory().await.unwrap();
+        let control = manager.dynamic_ram()[0].clone();
+        let file = File::from(std::os::fd::OwnedFd::from(
+            manager.guest_ram[1].mappable.clone().unwrap(),
+        ));
+        (manager, memory, control, file)
+    }
+
+    #[pal_async::async_test]
+    #[ignore = "requires an isolated 2 MiB hugepage pool smaller than 2 GiB"]
+    async fn hugetlb_sparse_capacity_allocates_and_reclaims_only_plugged_ranges(
+        _spawn: impl Spawn,
+    ) {
+        let (manager, memory, control, file) = build_hugetlb(BASE, 2 << 30, BLOCK, Some(0)).await;
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        assert!(
+            memory
+                .lock_user_gpns(AccessType::Read, &[BASE / 4096])
+                .is_err()
+        );
+        control.plug(BASE, 2 * BLOCK).await.unwrap();
+        assert_eq!(file.metadata().unwrap().blocks() * 512, 2 * BLOCK);
+        memory.write_plain(BASE, &11u64).unwrap();
+        memory.write_plain(BASE + BLOCK, &22u64).unwrap();
+        let mut cache = memory.cache_range(BASE, 8);
+        with_access(|scope| assert_eq!(cache.access(scope).read_plain::<u64>(0).unwrap(), 11));
+        let held = memory
+            .lock_user_gpns(AccessType::Read, &[BASE / 4096])
+            .unwrap();
+        assert!(matches!(
+            control.unplug(BASE, BLOCK).await,
+            Err(RamError::Busy)
+        ));
+        assert_eq!(file.metadata().unwrap().blocks() * 512, 2 * BLOCK);
+        drop(held);
+        control.unplug(BASE, BLOCK).await.unwrap();
+        assert_eq!(file.metadata().unwrap().blocks() * 512, BLOCK);
+        assert!(with_access(|scope| manager.va_mapper.refresh_cache(scope, BASE, 8)).is_none());
+        assert_eq!(memory.read_plain::<u64>(BASE + BLOCK).unwrap(), 22);
+        control.plug(BASE, BLOCK).await.unwrap();
+        with_access(|scope| assert_eq!(cache.access(scope).read_plain::<u64>(0).unwrap(), 0));
+        manager.reset_dynamic_ram().await.unwrap();
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        assert_eq!(control.plugged_size().await.unwrap(), 0);
+    }
+
+    #[pal_async::async_test]
+    #[ignore = "requires an isolated 2 MiB pool smaller than 2 GiB and zero hugepage overcommit"]
+    async fn hugetlb_failed_partial_allocation_rolls_back_before_admission(_spawn: impl Spawn) {
+        let (manager, memory, control, file) = build_hugetlb(BASE, 2 << 30, BLOCK, None).await;
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        assert!(matches!(
+            control.plug(BASE, 2 << 30).await,
+            Err(RamError::Busy)
+        ));
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        assert_eq!(
+            control.state(BASE, 2 << 30).await.unwrap(),
+            RamState::Unplugged
+        );
+        assert_eq!(control.plugged_size().await.unwrap(), 0);
+        assert!(with_access(|scope| manager.va_mapper.refresh_cache(scope, BASE, 8)).is_none());
+        assert!(
+            memory
+                .lock_user_gpns(AccessType::Read, &[BASE / 4096])
+                .is_err()
+        );
+        control.plug(BASE, BLOCK).await.unwrap();
+        memory.write_plain(BASE, &123u64).unwrap();
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 123);
+        manager.reset_dynamic_ram().await.unwrap();
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+    }
+
+    #[pal_async::async_test]
+    #[ignore = "requires 1 GiB hugetlb support with an empty 1 GiB pool"]
+    async fn hugetlb_gigabyte_window_starts_without_reserving_capacity(_spawn: impl Spawn) {
+        let base = 1 << 30;
+        let (manager, _memory, control, file) = build_hugetlb(base, 2 * base, base, None).await;
+        assert_eq!(control.block_size(), base);
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        let _secondary = manager
+            .mapping_manager
+            .client()
+            .new_uncached_eager_mapper()
+            .await
+            .unwrap();
+        assert!(matches!(
+            control.plug(base, base).await,
+            Err(RamError::Busy)
+        ));
+        assert_eq!(file.metadata().unwrap().blocks(), 0);
+        assert_eq!(control.plugged_size().await.unwrap(), 0);
+        manager.reset_dynamic_ram().await.unwrap();
+    }
 
     async fn build() -> (GuestMemoryManager, GuestMemory, DynamicRamClient) {
         build_with_private(false).await

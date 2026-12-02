@@ -147,7 +147,12 @@ pub(super) struct MemoryLayoutInput<'a> {
     /// allocator computes the smallest layout it can; host fit is validation.
     pub physical_address_size: u8,
     /// Dedicated dynamic capacities, in device configuration order.
-    pub virtio_mem_capacities: &'a [u64],
+    pub virtio_mem_windows: &'a [VirtioMemLayout],
+}
+
+pub(super) struct VirtioMemLayout {
+    pub capacity: u64,
+    pub alignment: u64,
 }
 
 /// Architectural reserved zone: LAPIC, IOAPIC, battery, TPM on x86_64;
@@ -191,8 +196,8 @@ pub(super) fn validate_virtio_mem(
         "virtio-mem guest proximity domain exceeds 16 bits"
     );
     anyhow::ensure!(
-        !memory.hugepages && !memory.prefetch_memory && allocation.file.is_none(),
-        "virtio-mem currently requires ordinary dynamic backing without explicit hugepages, prefetch or existing files"
+        !memory.prefetch_memory && allocation.file.is_none(),
+        "virtio-mem does not yet support dynamic prefetch or existing files"
     );
     Ok(())
 }
@@ -460,22 +465,26 @@ pub(super) fn resolve_memory_layout(
         builder.ram(format!("ram{vnode}"), ram_ranges, ram_size, ram_alignment);
     }
 
-    let mut virtio_mem_ranges = vec![MemoryRange::EMPTY; input.virtio_mem_capacities.len()];
-    for (index, (&capacity, range)) in input
-        .virtio_mem_capacities
+    let mut virtio_mem_ranges = vec![MemoryRange::EMPTY; input.virtio_mem_windows.len()];
+    for (index, (window, range)) in input
+        .virtio_mem_windows
         .iter()
         .zip(&mut virtio_mem_ranges)
         .enumerate()
     {
+        let capacity = window.capacity;
         anyhow::ensure!(
-            capacity != 0 && capacity.is_multiple_of(openvmm_defs::config::VIRTIO_MEM_ALIGNMENT),
-            "virtio-mem capacity must be a multiple of 128 MiB"
+            window.alignment.is_power_of_two()
+                && window.alignment >= openvmm_defs::config::VIRTIO_MEM_ALIGNMENT
+                && capacity != 0
+                && capacity.is_multiple_of(window.alignment),
+            "virtio-mem capacity must align to its hotplug/backing geometry"
         );
         builder.request(
             format!("virtio-mem{index}"),
             range,
             capacity,
-            openvmm_defs::config::VIRTIO_MEM_ALIGNMENT,
+            window.alignment,
             Placement::PostMmio,
         );
     }
@@ -774,7 +783,8 @@ mod tests {
     fn virtio_mem_window_is_separate_from_boot_ram_and_mmio() {
         let baseline = resolve_memory_layout(input(&[GB], None)).unwrap();
         let mut request = input(&[GB], None);
-        request.virtio_mem_capacities = &[2 * GB];
+        let windows = [window(2 * GB)];
+        request.virtio_mem_windows = &windows;
         let resolved = resolve_memory_layout(request).unwrap();
         let window = resolved.virtio_mem_ranges[0];
         assert_eq!(window.len(), 2 * GB);
@@ -802,21 +812,38 @@ mod tests {
         assert!(resolve_memory_layout(request).is_ok());
         let mut request = input(&[GB], None);
         request.physical_address_size = 33;
-        request.virtio_mem_capacities = &[8 * GB];
+        let windows = [window(8 * GB)];
+        request.virtio_mem_windows = &windows;
         assert!(resolve_memory_layout(request).is_err());
         let mut request = input(&[GB], None);
-        request.virtio_mem_capacities = &[1];
+        let windows = [window(1)];
+        request.virtio_mem_windows = &windows;
         assert!(resolve_memory_layout(request).is_err());
         let mut request = input(&[GB], None);
         request.physical_address_size = 33;
-        request.virtio_mem_capacities = &[2 * GB, 2 * GB];
+        let windows = [window(2 * GB), window(2 * GB)];
+        request.virtio_mem_windows = &windows;
         assert!(resolve_memory_layout(request).is_err());
+    }
+
+    #[test]
+    fn gigabyte_backing_aligns_the_entire_dynamic_window() {
+        let mut request = input(&[GB], None);
+        let windows = [VirtioMemLayout {
+            capacity: 2 * GB,
+            alignment: GB,
+        }];
+        request.virtio_mem_windows = &windows;
+        let resolved = resolve_memory_layout(request).unwrap();
+        assert!(resolved.virtio_mem_ranges[0].start().is_multiple_of(GB));
+        assert_eq!(resolved.virtio_mem_ranges[0].len(), 2 * GB);
     }
 
     #[test]
     fn multiple_dynamic_windows_are_disjoint_and_outside_boot_ram() {
         let mut request = input(&[GB, 0], None);
-        request.virtio_mem_capacities = &[GB, 2 * GB];
+        let windows = [window(GB), window(2 * GB)];
+        request.virtio_mem_windows = &windows;
         let resolved = resolve_memory_layout(request).unwrap();
         let windows = &resolved.virtio_mem_ranges;
         assert_eq!(windows.len(), 2);
@@ -893,7 +920,7 @@ mod tests {
         assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
         allocations[0].memory.private_memory = false;
         allocations[0].memory.hugepages = true;
-        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_err());
+        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
         allocations[0].memory.hugepages = false;
         numa.nodes.push(NumaNode {
             mem: None,
@@ -917,12 +944,19 @@ mod tests {
             ram_start_address: 0,
             vtl2_framebuffer_size: 0,
             physical_address_size: 46,
-            virtio_mem_capacities: &[],
+            virtio_mem_windows: &[],
         }
     }
 
     fn resolve(input: MemoryLayoutInput<'_>) -> MemoryLayout {
         resolve_memory_layout(input).unwrap().memory_layout
+    }
+
+    fn window(capacity: u64) -> VirtioMemLayout {
+        VirtioMemLayout {
+            capacity,
+            alignment: openvmm_defs::config::VIRTIO_MEM_ALIGNMENT,
+        }
     }
 
     fn vtl2_layout(size: u64) -> Vtl2MemoryLayoutRequest {

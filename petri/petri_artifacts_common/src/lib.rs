@@ -21,6 +21,8 @@ pub mod capabilities {
 
     /// Support for resetting a partition with nested virtualization enabled.
     pub const NESTED_RESET: &str = "nested_reset";
+    /// A host 2 MiB hugetlb pool sufficient for the virtio-mem resize scenario.
+    pub const VIRTIO_MEM_HUGETLB: &str = "virtio_mem_hugetlb";
 
     /// All capability names known to petri, including those defined by
     /// tests.
@@ -30,6 +32,7 @@ pub mod capabilities {
         NESTED_VIRT,
         NESTED_MSHV,
         NESTED_RESET,
+        VIRTIO_MEM_HUGETLB,
         "test_disk",
         "edu_initiator",
         "ivshmem_target",

@@ -1345,10 +1345,21 @@ impl InitializedVm {
         } else {
             0
         };
-        let virtio_mem_capacities: Vec<_> = cfg
+        let virtio_mem_windows: Vec<_> = cfg
             .virtio_mem
             .iter()
-            .map(|memory| memory.capacity)
+            .map(|device| {
+                let allocation = cfg
+                    .memory_allocations
+                    .iter()
+                    .find(|allocation| Some(&allocation.id) == device.allocation.as_ref())
+                    .expect("validated dynamic allocation");
+                super::memory_layout::VirtioMemLayout {
+                    capacity: device.capacity,
+                    alignment: openvmm_defs::config::VIRTIO_MEM_ALIGNMENT
+                        .max(allocation.dynamic_block_size()),
+                }
+            })
             .collect();
         let resolved_layout = resolve_memory_layout(MemoryLayoutInput {
             node_mem_sizes: &node_mem_sizes,
@@ -1360,7 +1371,7 @@ impl InitializedVm {
             ram_start_address,
             vtl2_framebuffer_size,
             physical_address_size,
-            virtio_mem_capacities: &virtio_mem_capacities,
+            virtio_mem_windows: &virtio_mem_windows,
         })
         .context("invalid memory configuration")?;
         let mem_layout = resolved_layout.memory_layout;
@@ -1563,15 +1574,15 @@ impl InitializedVm {
                 .find(|allocation| &allocation.id == id)
                 .expect("validated dynamic allocation");
             let memory = &allocation.memory;
-            memory_builder = memory_builder.add_backing(
-                membacking::RamBackingRequest::dynamic(
-                    range,
-                    openvmm_defs::config::VIRTIO_MEM_BLOCK_SIZE,
-                )
-                .private_memory(memory.private_memory)
-                .transparent_hugepages(memory.transparent_hugepages)
-                .host_numa_node(memory.host_numa_node),
-            );
+            let mut backing =
+                membacking::RamBackingRequest::dynamic(range, allocation.dynamic_block_size())
+                    .private_memory(memory.private_memory)
+                    .transparent_hugepages(memory.transparent_hugepages)
+                    .host_numa_node(memory.host_numa_node);
+            if memory.hugepages {
+                backing = backing.hugepages(memory.hugepage_size);
+            }
+            memory_builder = memory_builder.add_backing(backing);
         }
 
         #[cfg(all(windows, feature = "virt_whp"))]

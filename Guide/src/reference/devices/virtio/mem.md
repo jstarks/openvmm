@@ -50,6 +50,26 @@ copied into secondary or remote guest-memory mappers. Host NUMA placement and
 optional THP remain allocation-local. Shared and private dynamic allocations
 may coexist in the same VM.
 
+For explicit hugetlb backing on Linux, use a shared dynamic allocation:
+
+```text
+--memory-allocation id=boot,size=2G
+--memory-allocation id=hot,size=4G,kind=dynamic,hugepages=on,hugepage_size=2M
+--virtio-mem allocation=hot,requested=512M
+```
+
+Provide a host hugepage pool of the selected size, on `host_numa_node` if
+specified. Capacity does not reserve or allocate that whole pool: each accepted
+PLUG allocates its exact range before granting access. Allocation pressure rolls
+back any partial allocation and returns BUSY for retry; UNPLUG returns the pages
+after draining host accesses. Boot hugetlb allocations still allocate eagerly.
+
+The device block size is the larger of 2 MiB and the backing hugepage size.
+Capacity must align to both 128 MiB and the device block size; initial and runtime
+targets must align to the block size. For example, 1 GiB hugepages require 1 GiB
+blocks, capacity alignment and target increments. The 128 MiB minimum window
+alignment is not a host allocation batch. Hugetlb cannot use `shared=off`.
+
 The transport defaults to `bus=mmio`; `bus=pci` selects the existing conventional
 PCI transport and requires a platform configured with that bus. PCIe port and
 VPCI selection are not supported for this device.
@@ -118,7 +138,8 @@ BUSY responses rather than discarding memory still used by I/O.
 ```admonish warning
 The Linux prototype retains VA and partition mappings. Shared backing is reclaimed
 by punching file holes; private anonymous backing uses `MADV_DONTNEED` on its
-owning mapper. Accessing unplugged blocks can allocate host memory again.
+owning mapper. Accessing unplugged blocks can allocate host memory again;
+hugetlb access can instead fail when no hugepage is available.
 This is not a hard memory limit against a nonconforming guest.
 ```
 
@@ -131,8 +152,9 @@ A full VM reset clears dynamic RAM after devices stop; ordinary boot RAM is
 unaffected.
 
 The prototype supports multiple independently controlled windows on Linux. Each dynamic
-allocation supports ordinary shared or private anonymous RAM, optional THP and
-host NUMA binding, but not explicit hugepages, files or prefetch. Boot allocations
+allocation supports ordinary shared or private anonymous RAM with optional THP,
+or shared hugetlb backing, with independent host NUMA binding. Dynamic files and
+prefetch remain unsupported. Boot allocations
 have independent backing policies. Windows hosts, isolation/VTL2, assigned
 devices, external vhost-user memory sharing, save/restore, and servicing are not
 supported. Persistent suspend is not advertised.

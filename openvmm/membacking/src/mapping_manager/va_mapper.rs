@@ -593,6 +593,10 @@ impl MapperTask {
             MappingBacking::File {
                 mappable,
                 file_offset,
+            }
+            | MappingBacking::FileNoReserve {
+                mappable,
+                file_offset,
             } => {
                 self.map_file(&params, mappable, *file_offset, deferred_protect)?;
                 false
@@ -658,6 +662,16 @@ impl MapperTask {
         // `deferred_protect` is only consulted on Windows below; keep it live on
         // other targets so the shared parameter doesn't warn.
         let _ = deferred_protect;
+        #[cfg(not(target_os = "linux"))]
+        if matches!(&params.backing, MappingBacking::FileNoReserve { .. }) {
+            return Err(MappingError::new(
+                range,
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "non-reserving file mappings require Linux",
+                ),
+            ));
+        }
         let map_result = cfg_select! {
             windows => self.inner.mapping.map_view_of_file_access(
                 range.start() as usize,
@@ -668,6 +682,15 @@ impl MapperTask {
                 access,
                 numa_node,
             ),
+            target_os = "linux" => {
+                if matches!(&params.backing, MappingBacking::FileNoReserve { .. }) {
+                    self.inner.mapping.map_file_no_reserve(
+                        range.start() as usize, range.len() as usize, mappable, file_offset, writable)
+                } else {
+                    self.inner.mapping.map_file(
+                        range.start() as usize, range.len() as usize, mappable, file_offset, writable)
+                }
+            },
             _ => self.inner.mapping.map_file(
                 range.start() as usize,
                 range.len() as usize,

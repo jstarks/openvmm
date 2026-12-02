@@ -3,6 +3,8 @@
 
 //! Configuration for the VM worker.
 
+mod memory;
+pub use memory::{MemoryAllocationConfig, MemoryAllocationKind};
 pub use serial_uart_resources::UartId;
 pub use smbios_defs::SmbiosBiosOverrides;
 pub use smbios_defs::SmbiosConfig;
@@ -39,6 +41,8 @@ pub struct Config {
     pub pcie_generic_initiators: Vec<PcieGenericInitiatorConfig>,
     pub vpci_devices: Vec<VpciDeviceConfig>,
     pub numa: NumaTopology,
+    /// Named allocations, independent of guest NUMA topology.
+    pub memory_allocations: Vec<MemoryAllocationConfig>,
     pub processor_topology: ProcessorTopologyConfig,
     pub hypervisor: HypervisorConfig,
     pub chipset: BaseChipsetManifest,
@@ -51,6 +55,8 @@ pub struct Config {
     pub vga_firmware: Option<RomFileLocation>,
     pub vtl2_gfx: bool,
     pub virtio_devices: Vec<(VirtioBus, Resource<VirtioDeviceHandle>)>,
+    /// Manager-owned memory hotplug windows.
+    pub virtio_mem: Vec<VirtioMemConfig>,
     #[cfg(windows)]
     pub vpci_resources: Vec<virt_whp::device::DeviceHandle>,
     pub vmgs: Option<VmgsResource>,
@@ -490,7 +496,7 @@ pub enum ArchTopologyConfig {
     Aarch64(Aarch64TopologyConfig),
 }
 
-/// Per-node memory allocation configuration.
+/// Allocation size and backing policy, independent of guest NUMA topology.
 #[derive(Debug, Clone, Copy, MeshPayload)]
 pub struct MemoryConfig {
     pub mem_size: u64,
@@ -517,8 +523,8 @@ pub struct NumaTopology {
 /// A single virtual NUMA node.
 #[derive(Debug, MeshPayload)]
 pub struct NumaNode {
-    /// Memory allocation for this node. `None` means a CPU-only or
-    /// device-only node.
+    /// Legacy boot-memory shorthand. Normalized into named allocations before
+    /// constructing the VM; explicit allocations cannot be mixed with it.
     pub mem: Option<MemoryConfig>,
     /// VP assignment for this node.
     pub vps: VpAssignment,
@@ -608,6 +614,44 @@ pub enum PcatBootDevice {
 pub enum VirtioBus {
     Mmio,
     Pci,
+}
+
+/// Device block size for the initial virtio-mem implementation.
+pub const VIRTIO_MEM_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
+/// Window alignment for Linux memory-hotplug units.
+pub const VIRTIO_MEM_ALIGNMENT: u64 = 128 * 1024 * 1024;
+
+/// Intent for one fixed-lifetime virtio-mem window, separate from boot RAM.
+#[derive(Debug, Clone, MeshPayload)]
+pub struct VirtioMemConfig {
+    /// Named dynamic allocation. `None` uses the legacy capacity shorthand.
+    pub allocation: Option<String>,
+    /// Maximum capacity, not initially populated RAM.
+    pub capacity: u64,
+    /// Host target for the initial plugged byte count.
+    pub requested_size: u64,
+    /// Transport for the device's request queue.
+    pub bus: VirtioBus,
+}
+
+impl VirtioMemConfig {
+    /// Validates geometry independently of the host backend.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.allocation.as_ref().is_none_or(|id| !id.is_empty()),
+            "virtio-mem allocation ID must not be empty"
+        );
+        anyhow::ensure!(
+            self.capacity != 0 && self.capacity.is_multiple_of(VIRTIO_MEM_ALIGNMENT),
+            "virtio-mem capacity must be a nonzero multiple of 128 MiB"
+        );
+        anyhow::ensure!(
+            self.requested_size <= self.capacity
+                && self.requested_size.is_multiple_of(VIRTIO_MEM_BLOCK_SIZE),
+            "virtio-mem requested size must be a multiple of 2 MiB within capacity"
+        );
+        Ok(())
+    }
 }
 
 /// Policy for the partition when mapping VTL0 memory late.

@@ -81,6 +81,8 @@ pub(super) struct ResolvedMemoryLayout {
     /// type is configured per VM, so this is keyed by type rather than stored
     /// as three independent fields.
     pub iommu_ranges: ResolvedIommuRanges,
+    /// Dynamic RAM window; deliberately absent from firmware boot RAM/MMIO.
+    pub virtio_mem_ranges: Vec<MemoryRange>,
 }
 
 /// Resolved MMIO ranges for the VM's IOMMU, keyed by IOMMU type.
@@ -144,6 +146,8 @@ pub(super) struct MemoryLayoutInput<'a> {
     /// Host-supported physical address width used only after allocation. The
     /// allocator computes the smallest layout it can; host fit is validation.
     pub physical_address_size: u8,
+    /// Dedicated dynamic capacities, in device configuration order.
+    pub virtio_mem_capacities: &'a [u64],
 }
 
 /// Architectural reserved zone: LAPIC, IOAPIC, battery, TPM on x86_64;
@@ -152,6 +156,82 @@ const ARCH_RESERVED: MemoryRange = cfg_select! {
     guest_arch = "x86_64" => MemoryRange::new(0xFE00_0000..0x1_0000_0000),
     guest_arch = "aarch64" => MemoryRange::new(0xEF00_0000..0x1_0000_0000),
 };
+
+pub(super) fn validate_virtio_mem(
+    request: &openvmm_defs::config::VirtioMemConfig,
+    numa: &openvmm_defs::config::NumaTopology,
+    allocations: &[openvmm_defs::config::MemoryAllocationConfig],
+    hypervisor: &openvmm_defs::config::HypervisorConfig,
+    restoring: bool,
+) -> anyhow::Result<()> {
+    request.validate()?;
+    anyhow::ensure!(
+        cfg!(target_os = "linux"),
+        "virtio-mem currently requires a Linux host"
+    );
+    anyhow::ensure!(
+        hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
+        "virtio-mem does not support isolation or VTL2"
+    );
+    anyhow::ensure!(
+        !restoring,
+        "virtio-mem does not support memory restore or servicing"
+    );
+    let allocation = allocations
+        .iter()
+        .find(|allocation| Some(&allocation.id) == request.allocation.as_ref())
+        .context("virtio-mem allocation was not resolved")?;
+    let memory = &allocation.memory;
+    anyhow::ensure!(
+        (allocation.vnode as usize) < numa.nodes.len(),
+        "virtio-mem allocation references an unknown guest node"
+    );
+    anyhow::ensure!(
+        u16::try_from(allocation.vnode).is_ok(),
+        "virtio-mem guest proximity domain exceeds 16 bits"
+    );
+    anyhow::ensure!(
+        !memory.hugepages && !memory.prefetch_memory && allocation.file.is_none(),
+        "virtio-mem currently requires ordinary dynamic backing without explicit hugepages, prefetch or existing files"
+    );
+    Ok(())
+}
+
+/// Splits node-ordered boot GPA ranges into independently backed allocations.
+pub(super) fn allocate_boot_ranges(
+    allocations: &[openvmm_defs::config::MemoryAllocationConfig],
+    ranges: Vec<Vec<MemoryRange>>,
+) -> anyhow::Result<Vec<Vec<MemoryRange>>> {
+    let mut ranges: Vec<std::collections::VecDeque<_>> =
+        ranges.into_iter().map(Into::into).collect();
+    let mut result = Vec::with_capacity(allocations.len());
+    for allocation in allocations {
+        let mut assigned = Vec::new();
+        if allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot {
+            let node = ranges
+                .get_mut(allocation.vnode as usize)
+                .context("unknown allocation NUMA node")?;
+            let mut remaining = allocation.memory.mem_size;
+            while remaining != 0 {
+                let range = node
+                    .pop_front()
+                    .context("allocation exceeds node boot RAM")?;
+                let size = remaining.min(range.len());
+                assigned.push(MemoryRange::new(range.start()..range.start() + size));
+                if size < range.len() {
+                    node.push_front(MemoryRange::new(range.start() + size..range.end()));
+                }
+                remaining -= size;
+            }
+        }
+        result.push(assigned);
+    }
+    anyhow::ensure!(
+        ranges.iter().all(|node| node.is_empty()),
+        "unassigned boot RAM"
+    );
+    Ok(result)
+}
 
 pub(super) fn resolve_memory_layout(
     input: MemoryLayoutInput<'_>,
@@ -380,6 +460,26 @@ pub(super) fn resolve_memory_layout(
         builder.ram(format!("ram{vnode}"), ram_ranges, ram_size, ram_alignment);
     }
 
+    let mut virtio_mem_ranges = vec![MemoryRange::EMPTY; input.virtio_mem_capacities.len()];
+    for (index, (&capacity, range)) in input
+        .virtio_mem_capacities
+        .iter()
+        .zip(&mut virtio_mem_ranges)
+        .enumerate()
+    {
+        anyhow::ensure!(
+            capacity != 0 && capacity.is_multiple_of(openvmm_defs::config::VIRTIO_MEM_ALIGNMENT),
+            "virtio-mem capacity must be a multiple of 128 MiB"
+        );
+        builder.request(
+            format!("virtio-mem{index}"),
+            range,
+            capacity,
+            openvmm_defs::config::VIRTIO_MEM_ALIGNMENT,
+            Placement::PostMmio,
+        );
+    }
+
     // VTL2 chipset MMIO is implementation-private — placed after all
     // VTL0-visible RAM/MMIO so enabling VTL2 does not move VTL0 addresses.
     let mut vtl2_chipset_mmio = MemoryRange::EMPTY;
@@ -536,6 +636,7 @@ pub(super) fn resolve_memory_layout(
     }
 
     Ok(ResolvedMemoryLayout {
+        virtio_mem_ranges,
         memory_layout,
         pcie_root_complex_ranges,
         virtio_mmio_region,
@@ -627,6 +728,181 @@ mod tests {
         vtl2_chipset_mmio_size: 0,
     };
 
+    #[test]
+    fn independent_backings_split_node_ranges_without_losing_holes() {
+        use openvmm_defs::config::{MemoryAllocationConfig, MemoryAllocationKind, MemoryConfig};
+        let allocation = |id: &str, size, vnode| MemoryAllocationConfig {
+            id: id.into(),
+            vnode,
+            kind: MemoryAllocationKind::Boot,
+            memory: MemoryConfig {
+                mem_size: size,
+                prefetch_memory: false,
+                private_memory: false,
+                transparent_hugepages: false,
+                hugepages: false,
+                hugepage_size: None,
+                host_numa_node: None,
+            },
+            file: None,
+        };
+        let allocations = vec![
+            allocation("first", 3 * GB, 0),
+            allocation("other-node", GB, 1),
+            allocation("second", GB, 0),
+        ];
+        let ranges = vec![
+            vec![
+                MemoryRange::new(0..2 * GB),
+                MemoryRange::new(4 * GB..6 * GB),
+            ],
+            vec![MemoryRange::new(6 * GB..7 * GB)],
+        ];
+        let result = allocate_boot_ranges(&allocations, ranges).unwrap();
+        assert_eq!(
+            result[0],
+            [
+                MemoryRange::new(0..2 * GB),
+                MemoryRange::new(4 * GB..5 * GB)
+            ]
+        );
+        assert_eq!(result[1], [MemoryRange::new(6 * GB..7 * GB)]);
+        assert_eq!(result[2], [MemoryRange::new(5 * GB..6 * GB)]);
+    }
+
+    #[test]
+    fn virtio_mem_window_is_separate_from_boot_ram_and_mmio() {
+        let baseline = resolve_memory_layout(input(&[GB], None)).unwrap();
+        let mut request = input(&[GB], None);
+        request.virtio_mem_capacities = &[2 * GB];
+        let resolved = resolve_memory_layout(request).unwrap();
+        let window = resolved.virtio_mem_ranges[0];
+        assert_eq!(window.len(), 2 * GB);
+        assert!(
+            window
+                .start()
+                .is_multiple_of(openvmm_defs::config::VIRTIO_MEM_ALIGNMENT)
+        );
+        assert_eq!(resolved.memory_layout.ram(), baseline.memory_layout.ram());
+        assert_eq!(resolved.memory_layout.mmio(), baseline.memory_layout.mmio());
+        for range in resolved.memory_layout.ram() {
+            assert!(!range.range.overlaps(&window));
+        }
+        for range in resolved.memory_layout.mmio() {
+            assert!(!range.overlaps(&window));
+        }
+        assert!(window.end() > resolved.memory_layout.end_of_layout());
+        assert!(baseline.virtio_mem_ranges.is_empty());
+    }
+
+    #[test]
+    fn virtio_mem_capacity_participates_in_address_width_validation() {
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        assert!(resolve_memory_layout(request).is_ok());
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        request.virtio_mem_capacities = &[8 * GB];
+        assert!(resolve_memory_layout(request).is_err());
+        let mut request = input(&[GB], None);
+        request.virtio_mem_capacities = &[1];
+        assert!(resolve_memory_layout(request).is_err());
+        let mut request = input(&[GB], None);
+        request.physical_address_size = 33;
+        request.virtio_mem_capacities = &[2 * GB, 2 * GB];
+        assert!(resolve_memory_layout(request).is_err());
+    }
+
+    #[test]
+    fn multiple_dynamic_windows_are_disjoint_and_outside_boot_ram() {
+        let mut request = input(&[GB, 0], None);
+        request.virtio_mem_capacities = &[GB, 2 * GB];
+        let resolved = resolve_memory_layout(request).unwrap();
+        let windows = &resolved.virtio_mem_ranges;
+        assert_eq!(windows.len(), 2);
+        assert!(!windows[0].overlaps(&windows[1]));
+        assert_eq!(windows[0].len(), GB);
+        assert_eq!(windows[1].len(), 2 * GB);
+        for window in windows {
+            assert!(
+                window
+                    .start()
+                    .is_multiple_of(openvmm_defs::config::VIRTIO_MEM_ALIGNMENT)
+            );
+            assert!(
+                resolved
+                    .memory_layout
+                    .ram()
+                    .iter()
+                    .all(|ram| !ram.range.overlaps(window))
+            );
+            assert!(
+                resolved
+                    .memory_layout
+                    .mmio()
+                    .iter()
+                    .all(|mmio| !mmio.overlaps(window))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn virtio_mem_rejects_unsupported_memory_modes() {
+        use openvmm_defs::config::{
+            HypervisorConfig, MemoryConfig, NumaNode, NumaTopology, VirtioBus, VirtioMemConfig,
+            VpAssignment,
+        };
+        let request = VirtioMemConfig {
+            allocation: Some("dynamic".into()),
+            capacity: GB,
+            requested_size: TWO_MB,
+            bus: VirtioBus::Mmio,
+        };
+        let mut numa = NumaTopology {
+            nodes: vec![NumaNode {
+                mem: Some(MemoryConfig {
+                    mem_size: GB,
+                    prefetch_memory: false,
+                    private_memory: false,
+                    transparent_hugepages: false,
+                    hugepages: false,
+                    hugepage_size: None,
+                    host_numa_node: None,
+                }),
+                vps: VpAssignment::FromTopology,
+            }],
+            distances: vec![],
+        };
+        let hypervisor = HypervisorConfig::default();
+        let mut allocations = vec![openvmm_defs::config::MemoryAllocationConfig {
+            id: "dynamic".into(),
+            vnode: 0,
+            kind: openvmm_defs::config::MemoryAllocationKind::Dynamic,
+            memory: *numa.nodes[0].mem.as_ref().unwrap(),
+            file: None,
+        }];
+        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, true).is_err());
+        numa.nodes[0].mem.as_mut().unwrap().private_memory = true;
+        // Boot policy is independent of the dynamic allocation.
+        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+        numa.nodes[0].mem.as_mut().unwrap().hugepages = true;
+        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+        allocations[0].memory.private_memory = true;
+        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+        allocations[0].memory.private_memory = false;
+        allocations[0].memory.hugepages = true;
+        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_err());
+        allocations[0].memory.hugepages = false;
+        numa.nodes.push(NumaNode {
+            mem: None,
+            vps: VpAssignment::Empty,
+        });
+        allocations[0].vnode = 1;
+        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+    }
+
     fn input(
         node_mem_sizes: &[u64],
         vtl2_layout: Option<Vtl2MemoryLayoutRequest>,
@@ -641,6 +917,7 @@ mod tests {
             ram_start_address: 0,
             vtl2_framebuffer_size: 0,
             physical_address_size: 46,
+            virtio_mem_capacities: &[],
         }
     }
 

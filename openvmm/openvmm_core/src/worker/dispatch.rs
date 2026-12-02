@@ -207,6 +207,7 @@ impl Manifest {
             hypervisor: config.hypervisor,
             numa: config.numa,
             disable_guest_memory_locking: config.disable_guest_memory_locking,
+            memory_allocations: config.memory_allocations,
             processor_topology: config.processor_topology,
             chipset: config.chipset,
             #[cfg(windows)]
@@ -216,6 +217,7 @@ impl Manifest {
             vga_firmware: config.vga_firmware,
             vtl2_gfx: config.vtl2_gfx,
             virtio_devices: config.virtio_devices,
+            virtio_mem: config.virtio_mem,
             vmbus: config.vmbus,
             vtl2_vmbus: config.vtl2_vmbus,
             #[cfg(all(windows, feature = "virt_whp"))]
@@ -261,6 +263,8 @@ pub struct Manifest {
     vga_firmware: Option<RomFileLocation>,
     vtl2_gfx: bool,
     virtio_devices: Vec<(VirtioBus, Resource<VirtioDeviceHandle>)>,
+    virtio_mem: Vec<openvmm_defs::config::VirtioMemConfig>,
+    memory_allocations: Vec<openvmm_defs::config::MemoryAllocationConfig>,
     vmbus: Option<VmbusConfig>,
     vtl2_vmbus: Option<VmbusConfig>,
     #[cfg(all(windows, feature = "virt_whp"))]
@@ -459,6 +463,7 @@ pub(crate) struct InitializedVm {
     gm: GuestMemory,
     cfg: Manifest,
     mem_layout: MemoryLayout,
+    hotplug_memory: Vec<vm_topology::memory::MemoryRangeWithNode>,
     resolved_pcie_root_complex_ranges: Vec<ResolvedPcieRootComplexRanges>,
     virtio_mmio_devices: Vec<VirtioMmioResource>,
     chipset_mmio: ChipsetMmioRanges,
@@ -898,7 +903,9 @@ struct LoadedVmInner {
     #[cfg(windows)]
     _kernel_vmnics: Vec<vmswitch::kernel::KernelVmNic>,
     numa_cfg: NumaTopology,
+    memory_allocations: Vec<openvmm_defs::config::MemoryAllocationConfig>,
     mem_layout: MemoryLayout,
+    hotplug_memory: Vec<vm_topology::memory::MemoryRangeWithNode>,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
     disable_guest_memory_locking: bool,
@@ -1108,19 +1115,42 @@ impl InitializedVm {
         hypervisor: &mut H,
         #[cfg_attr(not(guest_arch = "aarch64"), expect(unused_variables))]
         platform_info: virt::PlatformInfo,
-        cfg: Manifest,
+        mut cfg: Manifest,
         shared_memory: Option<SharedMemoryBacking>,
     ) -> anyhow::Result<Self>
     where
         H: virt::Hypervisor<Partition = P>,
         P: 'static + HvlitePartition,
     {
-        let node_mem_sizes: Vec<u64> = cfg
-            .numa
-            .nodes
-            .iter()
-            .map(|n| n.mem.as_ref().map_or(0, |m| m.mem_size))
-            .collect();
+        openvmm_defs::config::MemoryAllocationConfig::normalize(
+            &mut cfg.memory_allocations,
+            &mut cfg.numa,
+            &mut cfg.virtio_mem,
+        )?;
+        let acpi_memory = matches!(
+            &cfg.load_mode,
+            LoadMode::Linux {
+                boot_mode: openvmm_defs::config::LinuxDirectBootMode::Acpi,
+                ..
+            } | LoadMode::Uefi { .. }
+        );
+        anyhow::ensure!(
+            cfg.virtio_mem.is_empty() || cfg.numa.nodes.len() == 1 || acpi_memory,
+            "multi-node virtio-mem requires ACPI Linux direct boot or UEFI"
+        );
+        for memory in &cfg.virtio_mem {
+            super::memory_layout::validate_virtio_mem(
+                memory,
+                &cfg.numa,
+                &cfg.memory_allocations,
+                &cfg.hypervisor,
+                shared_memory.is_some(),
+            )?;
+        }
+        let node_mem_sizes = openvmm_defs::config::MemoryAllocationConfig::boot_sizes(
+            &cfg.memory_allocations,
+            cfg.numa.nodes.len(),
+        )?;
 
         let vmtime_keeper = VmTimeKeeper::new(&driver_source.simple(), VmTime::from_100ns(0));
         let vmtime_source = vmtime_keeper
@@ -1179,11 +1209,17 @@ impl InitializedVm {
             None
         };
 
+        // Virtio-mem handles are constructed after their memory backing is ready.
         let virtio_mmio_count = cfg
             .virtio_devices
             .iter()
             .filter(|(bus, _)| matches!(bus, VirtioBus::Mmio))
-            .count();
+            .count()
+            + cfg
+                .virtio_mem
+                .iter()
+                .filter(|memory| memory.bus == VirtioBus::Mmio)
+                .count();
         anyhow::ensure!(
             virtio_mmio_count <= 4096,
             "at most 4096 virtio-MMIO devices can be enumerated in ACPI"
@@ -1320,6 +1356,11 @@ impl InitializedVm {
         } else {
             0
         };
+        let virtio_mem_capacities: Vec<_> = cfg
+            .virtio_mem
+            .iter()
+            .map(|memory| memory.capacity)
+            .collect();
         let resolved_layout = resolve_memory_layout(MemoryLayoutInput {
             node_mem_sizes: &node_mem_sizes,
             layout: cfg.layout.clone(),
@@ -1330,6 +1371,7 @@ impl InitializedVm {
             ram_start_address,
             vtl2_framebuffer_size,
             physical_address_size,
+            virtio_mem_capacities: &virtio_mem_capacities,
         })
         .context("invalid memory configuration")?;
         let mem_layout = resolved_layout.memory_layout;
@@ -1354,6 +1396,23 @@ impl InitializedVm {
             })
             .collect::<Vec<_>>();
         let chipset_mmio = resolved_layout.chipset_mmio;
+        let virtio_mem_ranges = resolved_layout.virtio_mem_ranges;
+        let hotplug_memory: Vec<_> = cfg
+            .virtio_mem
+            .iter()
+            .zip(&virtio_mem_ranges)
+            .map(|(device, &range)| {
+                let allocation = cfg
+                    .memory_allocations
+                    .iter()
+                    .find(|allocation| Some(&allocation.id) == device.allocation.as_ref())
+                    .expect("validated dynamic allocation");
+                vm_topology::memory::MemoryRangeWithNode {
+                    range,
+                    vnode: allocation.vnode,
+                }
+            })
+            .collect();
 
         // Combine the IOMMU RC configs with the MMIO ranges from the layout
         // engine into the resolved per-instance resources. A VM has at most one
@@ -1443,24 +1502,24 @@ impl InitializedVm {
             ranges_by_node[r.vnode as usize].push(r.range);
         }
 
-        // VTL2 memory goes on the first node with memory.
-        if let Some(vtl2_range) = mem_layout.vtl2_range() {
-            let first_mem_node = cfg
-                .numa
-                .nodes
-                .iter()
-                .position(|n| n.mem.is_some())
-                .unwrap_or(0);
-            ranges_by_node[first_mem_node].push(vtl2_range);
-        }
-
         // For restore, an existing mappable can only be applied to
         // single-node configurations.
-        let nodes_with_ranges = ranges_by_node.iter().filter(|r| !r.is_empty()).count();
+        let boot_allocations = cfg
+            .memory_allocations
+            .iter()
+            .filter(|allocation| {
+                allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot
+            })
+            .count();
         let mut existing_mappable = if let Some(smb) = shared_memory {
-            if nodes_with_ranges > 1 {
+            if boot_allocations != 1
+                || cfg
+                    .memory_allocations
+                    .iter()
+                    .any(|allocation| allocation.file.is_some())
+            {
                 anyhow::bail!(
-                    "shared memory restore not supported with {nodes_with_ranges} memory nodes"
+                    "legacy shared memory restore requires one boot allocation without explicit file backing"
                 );
             }
             Some(smb.into_mappable())
@@ -1479,15 +1538,27 @@ impl InitializedVm {
                 matches!(cfg.load_mode, LoadMode::Pcat { .. }) || cfg.chipset.with_hyperv_vga,
             );
 
-        for (vnode, ranges) in ranges_by_node.into_iter().enumerate() {
-            if ranges.is_empty() {
+        let mut allocation_ranges =
+            super::memory_layout::allocate_boot_ranges(&cfg.memory_allocations, ranges_by_node)?;
+        if let Some(vtl2_range) = mem_layout.vtl2_range() {
+            let first = cfg
+                .memory_allocations
+                .iter()
+                .enumerate()
+                .filter(|(_, allocation)| {
+                    allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot
+                })
+                .min_by_key(|(_, allocation)| allocation.vnode)
+                .map(|(index, _)| index)
+                .context("VTL2 requires boot memory")?;
+            allocation_ranges[first].push(vtl2_range);
+        }
+        for (allocation, ranges) in cfg.memory_allocations.iter_mut().zip(allocation_ranges) {
+            if allocation.kind != openvmm_defs::config::MemoryAllocationKind::Boot {
                 continue;
             }
-
-            let mem = cfg.numa.nodes[vnode]
-                .mem
-                .as_ref()
-                .with_context(|| format!("node {vnode} has RAM ranges but no memory config"))?;
+            let vnode = allocation.vnode;
+            let mem = &allocation.memory;
 
             if let Some(size) = mem.hugepage_size
                 && !mem.hugepages
@@ -1506,8 +1577,33 @@ impl InitializedVm {
             if let Some(mappable) = existing_mappable.take() {
                 backing = backing.existing_mappable(mappable);
             }
+            if let Some(file) = allocation.file.take() {
+                backing = backing.existing_mappable(file.into());
+            }
 
             memory_builder = memory_builder.add_backing(backing);
+        }
+
+        for (device, &range) in cfg.virtio_mem.iter().zip(&virtio_mem_ranges) {
+            let id = device
+                .allocation
+                .as_ref()
+                .expect("validated dynamic allocation");
+            let allocation = cfg
+                .memory_allocations
+                .iter()
+                .find(|allocation| &allocation.id == id)
+                .expect("validated dynamic allocation");
+            let memory = &allocation.memory;
+            memory_builder = memory_builder.add_backing(
+                membacking::RamBackingRequest::dynamic(
+                    range,
+                    openvmm_defs::config::VIRTIO_MEM_BLOCK_SIZE,
+                )
+                .private_memory(memory.private_memory)
+                .transparent_hugepages(memory.transparent_hugepages)
+                .host_numa_node(memory.host_numa_node),
+            );
         }
 
         #[cfg(all(windows, feature = "virt_whp"))]
@@ -1531,12 +1627,40 @@ impl InitializedVm {
 
         let max_addr = mem_layout
             .end_of_layout()
-            .max(mem_layout.vtl2_range().map_or(0, |r| r.end()));
+            .max(mem_layout.vtl2_range().map_or(0, |r| r.end()))
+            .max(
+                virtio_mem_ranges
+                    .iter()
+                    .map(|range| range.end())
+                    .max()
+                    .unwrap_or(0),
+            );
 
         let mut memory_manager = memory_builder
             .build(max_addr)
             .await
             .context("failed to build guest memory")?;
+        for (config, affinity) in cfg.virtio_mem.iter().zip(&hotplug_memory) {
+            cfg.virtio_devices.push((
+                config.bus,
+                virtio_resources::mem::VirtioMemHandle {
+                    memory: vm_resource::kind::RamControlHandle {
+                        id: config
+                            .allocation
+                            .as_ref()
+                            .expect("resolved allocation")
+                            .clone(),
+                    }
+                    .into_resource(),
+                    proximity_domain: acpi_memory.then(|| {
+                        u16::try_from(affinity.vnode)
+                            .expect("validated virtio-mem proximity domain")
+                    }),
+                    requested_size: config.requested_size,
+                }
+                .into_resource(),
+            ));
+        }
 
         let gm = memory_manager
             .client()
@@ -1612,6 +1736,7 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
+            hotplug_memory,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             chipset_mmio,
@@ -1643,6 +1768,7 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
+            hotplug_memory,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_devices,
             chipset_mmio,
@@ -1654,6 +1780,34 @@ impl InitializedVm {
         } = self;
 
         let mut resolver = ResourceResolver::new();
+
+        let dynamic_ram = if !cfg.virtio_mem.is_empty() {
+            anyhow::ensure!(
+                cfg.virtio_mem.len() == memory_manager.dynamic_ram().len(),
+                "virtio-mem backing count mismatch"
+            );
+            Some(membacking::DynamicRamResolver::new(
+                cfg.virtio_mem
+                    .iter()
+                    .zip(memory_manager.dynamic_ram())
+                    .map(|(device, client)| {
+                        (
+                            device
+                                .allocation
+                                .as_ref()
+                                .expect("resolved allocation")
+                                .clone(),
+                            client.clone(),
+                        )
+                    })
+                    .collect(),
+            ))
+        } else {
+            None
+        };
+        if let Some(memory) = &dynamic_ram {
+            resolver.add_resolver(memory.clone());
+        }
 
         // Expose the partition reference time source, if available.
         if cfg.hypervisor.with_hv {
@@ -1717,6 +1871,7 @@ impl InitializedVm {
             chipset_device_worker::resolver::RemoteChipsetDeviceResolver(
                 OpenVmmRemoteDynamicResolvers {
                     vmgs: vmgs_client.clone(),
+                    dynamic_ram,
                 },
             ),
         );
@@ -1804,6 +1959,7 @@ impl InitializedVm {
                         let acpi_tables_builder = AcpiTablesBuilder {
                             processor_topology: &processor_topology,
                             mem_layout: &mem_layout,
+                            hotplug_memory: &hotplug_memory,
                             cache_topology: None,
                             pcie_host_bridges: &Vec::new(),
                             slit_info: pcat_slit_info.as_ref(),
@@ -3213,7 +3369,9 @@ impl InitializedVm {
                 hypervisor_cfg: cfg.hypervisor,
                 disable_guest_memory_locking: cfg.disable_guest_memory_locking,
                 numa_cfg: cfg.numa,
+                memory_allocations: cfg.memory_allocations,
                 mem_layout,
+                hotplug_memory,
                 processor_topology,
                 vmbus_redirect,
                 input_distributor,
@@ -3323,6 +3481,7 @@ impl LoadedVmInner {
         let acpi_builder = AcpiTablesBuilder {
             processor_topology: &self.processor_topology,
             mem_layout: &self.mem_layout,
+            hotplug_memory: &self.hotplug_memory,
             cache_topology: cache_topology.as_ref(),
             pcie_host_bridges: &self.pcie_host_bridges,
             slit_info: slit_info.as_ref(),
@@ -4438,9 +4597,11 @@ impl LoadedVm {
             vga_firmware: None,     // TODO
             vtl2_gfx: false,        // TODO
             virtio_devices: vec![], // TODO
+            virtio_mem: vec![],     // Unsupported for servicing.
+            memory_allocations: self.inner.memory_allocations,
             #[cfg(all(windows, feature = "virt_whp"))]
             vpci_resources: vec![], // TODO
-            vmgs: None,             // TODO
+            vmgs: None, // TODO
             firmware_event_send: self.inner.firmware_event_send,
             debugger_rpc: None,          // TODO
             vmbus_devices: vec![],       // TODO
@@ -4471,6 +4632,11 @@ impl LoadedVm {
         let resume = self.pause().await;
 
         self.state_units.reset().await?;
+        self.inner
+            .memory_manager
+            .reset_dynamic_ram()
+            .await
+            .context("failed to reset dynamic RAM")?;
         // TODO: _vmnic
         // TODO: gdb?
 
@@ -4767,6 +4933,7 @@ impl WatchdogCallback for WatchdogTimeout {
 #[derive(MeshPayload, Clone)]
 struct OpenVmmRemoteDynamicResolvers {
     vmgs: Option<vmgs_broker::VmgsClient>,
+    dynamic_ram: Option<membacking::DynamicRamResolver>,
 }
 
 impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResolvers {
@@ -4778,6 +4945,9 @@ impl chipset_device_worker::RemoteDynamicResolvers for OpenVmmRemoteDynamicResol
     ) -> anyhow::Result<()> {
         if let Some(vmgs) = self.vmgs {
             resolver.add_resolver(vmgs);
+        }
+        if let Some(memory) = self.dynamic_ram {
+            resolver.add_resolver(memory);
         }
         Ok(())
     }

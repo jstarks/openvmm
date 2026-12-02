@@ -166,6 +166,15 @@ impl PetriVmConfigOpenVmm {
                     .nodes
                     .iter()
                     .filter_map(|n| n.mem.as_ref())
+                    .chain(
+                        config
+                            .memory_allocations
+                            .iter()
+                            .filter(|allocation| {
+                                allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot
+                            })
+                            .map(|allocation| &allocation.memory),
+                    )
                     .map(|m| m.mem_size)
                     .sum();
                 openvmm_helpers::shared_memory::open_memory_backing_file(mem_path, total_mem_size)
@@ -182,6 +191,12 @@ impl PetriVmConfigOpenVmm {
             .iter()
             .enumerate()
             .filter_map(|(i, n)| n.mem.as_ref().map(|m| (i, m)))
+            .chain(
+                config
+                    .memory_allocations
+                    .iter()
+                    .map(|allocation| (allocation.vnode as usize, &allocation.memory)),
+            )
         {
             tracing::info!(
                 node,

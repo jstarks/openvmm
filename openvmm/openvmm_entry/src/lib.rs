@@ -2274,6 +2274,7 @@ async fn vm_config_from_command_line(
             nested_virt: opt.nested_virt,
         },
         disable_guest_memory_locking: opt.force_guest_memory_bounce,
+        memory_allocations: vec![],
         #[cfg(windows)]
         kernel_vmnics,
         input: mesh::Receiver::new(),
@@ -2281,6 +2282,7 @@ async fn vm_config_from_command_line(
         vga_firmware,
         vtl2_gfx: opt.vtl2_gfx,
         virtio_devices,
+        virtio_mem: vec![],
         vmbus: (with_hv && !opt.no_vmbus).then_some(VmbusConfig {
             vsock_listener: vtl0_vsock_listener,
             vsock_path: opt.vmbus_vsock_path.clone(),

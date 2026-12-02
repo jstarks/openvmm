@@ -1389,6 +1389,7 @@ impl VmService {
             vpci_devices: vec![],
             numa,
             disable_guest_memory_locking: false,
+            memory_allocations: vec![],
             chipset: chipset.chipset,
             processor_topology: ProcessorTopologyConfig {
                 proc_count: config_proc_count,
@@ -1409,6 +1410,7 @@ impl VmService {
             vga_firmware: None,
             vtl2_gfx: false,
             virtio_devices: vec![],
+            virtio_mem: vec![],
             vmbus: (!req_config.disable_vmbus).then(VmbusConfig::default),
             vtl2_vmbus: None,
             vmbus_devices: vec![],

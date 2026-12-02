@@ -764,6 +764,8 @@ impl PetriVmConfigOpenVmm {
             input: mesh::Receiver::new(),
             vtl2_gfx: false,
             virtio_devices: vec![],
+            virtio_mem: vec![],
+            memory_allocations: vec![],
             #[cfg(windows)]
             vpci_resources: vec![],
             debugger_rpc: None,

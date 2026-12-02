@@ -128,6 +128,80 @@ pub struct NumaNodeCli {
     pub vps: Option<vmm_cli::BracketRangeList>,
 }
 
+/// Guest presentation for a CLI memory allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAllocationKindCli {
+    Boot,
+    Dynamic,
+}
+
+impl FromStr for MemoryAllocationKindCli {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "boot" => Ok(Self::Boot),
+            "dynamic" => Ok(Self::Dynamic),
+            _ => anyhow::bail!("allocation kind must be boot or dynamic"),
+        }
+    }
+}
+
+/// An independent backing allocation and its guest NUMA association.
+#[derive(Debug, Clone, PartialEq, Eq, vmm_cli::KeyValueArgs)]
+pub struct MemoryAllocationCli {
+    pub id: String,
+    #[kv(default = 0)]
+    pub node: u32,
+    #[kv(default = MemoryAllocationKindCli::Boot)]
+    pub kind: MemoryAllocationKindCli,
+    #[kv(flatten)]
+    pub memory: MemoryCli,
+    pub host_numa_node: Option<u32>,
+}
+
+impl MemoryAllocationCli {
+    pub fn to_config(&self) -> anyhow::Result<openvmm_defs::config::MemoryAllocationConfig> {
+        use openvmm_defs::config::{MemoryAllocationConfig, MemoryAllocationKind, MemoryConfig};
+        self.memory.validate()?;
+        let size = self
+            .memory
+            .size
+            .context("memory allocation requires size")?
+            .0;
+        let kind = match self.kind {
+            MemoryAllocationKindCli::Boot => MemoryAllocationKind::Boot,
+            MemoryAllocationKindCli::Dynamic => MemoryAllocationKind::Dynamic,
+        };
+        anyhow::ensure!(
+            self.memory.file.is_none() || self.memory.shared != Some(false),
+            "file backing conflicts with shared=off"
+        );
+        anyhow::ensure!(
+            kind != MemoryAllocationKind::Dynamic || self.memory.file.is_none(),
+            "dynamic file-backed reclaim is not yet supported"
+        );
+        Ok(MemoryAllocationConfig {
+            id: self.id.clone(),
+            vnode: self.node,
+            kind,
+            memory: MemoryConfig {
+                mem_size: size,
+                prefetch_memory: self.memory.prefetch,
+                private_memory: self.memory.shared == Some(false),
+                transparent_hugepages: self
+                    .memory
+                    .transparent_hugepages
+                    .unwrap_or(!self.memory.hugepages),
+                hugepages: self.memory.hugepages,
+                hugepage_size: self.memory.hugepage_size.map(|size| size.0),
+                host_numa_node: self.host_numa_node,
+            },
+            file: None,
+        })
+    }
+}
+
 /// NUMA distance parsed from `--numa-distance`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumaDistanceCli {
@@ -185,6 +259,13 @@ Examples:
     )]
     pub memory: MemoryCli,
 
+    /// Independent RAM allocation. Repeatable; kind=boot or dynamic. Node is
+    /// a guest NUMA node index; host_numa_node controls host placement separately.
+    #[clap(long = "memory-allocation", value_name = "id=ID,size=SIZE[,node=N,kind=boot|dynamic,...]",
+        conflicts_with_all = ["memory", "deprecated_private_memory", "deprecated_prefetch",
+            "deprecated_thp", "deprecated_memory_backing_file", "restore_snapshot"])]
+    pub memory_allocations: Vec<MemoryAllocationCli>,
+
     /// NUMA node configuration (repeatable, one per node).
     ///
     /// Each --numa specifies one guest NUMA node. Mutually exclusive with
@@ -199,7 +280,7 @@ Examples:
 Syntax: key=value[,key=value...]
 
 Options:
-    size=<SIZE>              RAM for this node (required)
+    size=<SIZE>              boot RAM for this node (required unless --memory-allocation is used)
     shared[=on|off]          use shared file-backed RAM, default on
     prefetch[=on|off]        pre-populate guest RAM mappings
     thp[=on|off]             mark node RAM as THP-eligible (Linux), default on
@@ -837,6 +918,10 @@ The openhcl personality requires explicit --hv --vtl2."#
     /// emulated PCIe at the specified port.
     #[clap(long, value_name = "[pcie_port=PORT:]PATH")]
     pub virtio_pmem: Option<VirtioPmemArgs>,
+
+    /// add a Linux-host virtio-mem window (repeatable; 128 MiB capacity alignment, 2 MiB blocks)
+    #[clap(long, value_name = "allocation=ID|capacity=SIZE[,requested=SIZE,bus=mmio|pci]", value_parser = parse_virtio_mem)]
+    pub virtio_mem: Vec<VirtioMemCli>,
 
     /// add a virtio entropy (RNG) device
     #[clap(long)]
@@ -1515,6 +1600,15 @@ impl Options {
 
     /// Returns the effective guest RAM size.
     pub fn memory_size(&self) -> u64 {
+        if !self.memory_allocations.is_empty() {
+            return self
+                .memory_allocations
+                .iter()
+                .filter(|allocation| allocation.kind == MemoryAllocationKindCli::Boot)
+                .filter_map(|allocation| allocation.memory.size)
+                .map(|size| size.0)
+                .sum();
+        }
         self.memory.size.map(|m| m.0).unwrap_or(DEFAULT_MEMORY_SIZE)
     }
 
@@ -1552,6 +1646,37 @@ impl Options {
     /// vs. legacy RAM, etc.) are enforced by the membacking builder at VM
     /// build time; those are not duplicated here.
     pub fn validate_memory_options(&self) -> anyhow::Result<()> {
+        if !self.memory_allocations.is_empty() {
+            let mut total = 0u64;
+            for allocation in &self.memory_allocations {
+                anyhow::ensure!(!allocation.id.is_empty(), "allocation ID must not be empty");
+                allocation.memory.validate()?;
+                let size = allocation
+                    .memory
+                    .size
+                    .context("memory allocation requires size")?
+                    .0;
+                if allocation.kind == MemoryAllocationKindCli::Boot {
+                    total = total
+                        .checked_add(size)
+                        .context("total boot memory size overflow")?;
+                }
+            }
+            anyhow::ensure!(total != 0, "VM requires boot memory");
+            if let Some(nodes) = &self.numa {
+                for node in nodes {
+                    anyhow::ensure!(
+                        node.memory == MemoryCli::default() && node.host_numa_node.is_none(),
+                        "--numa backing and size options conflict with --memory-allocation"
+                    );
+                }
+            }
+        } else if let Some(nodes) = &self.numa {
+            anyhow::ensure!(
+                nodes.iter().all(|node| node.memory.size.is_some()),
+                "numa node requires 'size' unless --memory-allocation is used"
+            );
+        }
         if self.memory.file.is_some() && self.deprecated_memory_backing_file.is_some() {
             anyhow::bail!("--memory file=... conflicts with --memory-backing-file");
         }
@@ -1823,6 +1948,53 @@ fn parse_pcie_port_prefix(s: &str) -> (Option<String>, &str) {
         }
     }
     (None, s)
+}
+
+/// Options for one manager-owned memory hotplug window.
+#[derive(Clone, Debug, PartialEq, vmm_cli::KeyValueArgs)]
+pub struct VirtioMemCli {
+    pub capacity: Option<vmm_cli::MemorySize>,
+    pub allocation: Option<String>,
+    #[kv(default = vmm_cli::MemorySize(0))]
+    pub requested: vmm_cli::MemorySize,
+    #[kv(default = VirtioBusCli::Mmio)]
+    pub bus: VirtioBusCli,
+}
+
+impl VirtioMemCli {
+    pub fn to_config(&self) -> anyhow::Result<openvmm_defs::config::VirtioMemConfig> {
+        use openvmm_defs::config::{VirtioBus, VirtioMemConfig};
+        let bus = match &self.bus {
+            VirtioBusCli::Mmio => VirtioBus::Mmio,
+            VirtioBusCli::Pci => VirtioBus::Pci,
+            _ => anyhow::bail!("virtio-mem supports bus=mmio or bus=pci"),
+        };
+        let config = VirtioMemConfig {
+            allocation: self.allocation.clone(),
+            capacity: self.capacity.map_or(0, |capacity| capacity.0),
+            requested_size: self.requested.0,
+            bus,
+        };
+        anyhow::ensure!(
+            self.capacity.is_some() != self.allocation.is_some(),
+            "virtio-mem requires exactly one of capacity or allocation"
+        );
+        if self.allocation.is_none() {
+            config.validate()?;
+        } else {
+            anyhow::ensure!(
+                self.allocation.as_ref().is_some_and(|id| !id.is_empty()),
+                "virtio-mem allocation ID must not be empty"
+            );
+        }
+        Ok(config)
+    }
+}
+
+fn parse_virtio_mem(value: &str) -> anyhow::Result<VirtioMemCli> {
+    let value: VirtioMemCli = value.parse()?;
+    value.to_config()?;
+    Ok(value)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2134,10 +2306,6 @@ fn parse_memory_config(s: &str) -> anyhow::Result<MemoryCli> {
 
 fn parse_numa_node(s: &str) -> anyhow::Result<NumaNodeCli> {
     let node: NumaNodeCli = s.parse()?;
-    anyhow::ensure!(
-        node.memory.size.is_some(),
-        "numa node requires 'size' option"
-    );
     anyhow::ensure!(
         node.memory.file.is_none(),
         "'file' is not supported in --numa"
@@ -5173,6 +5341,104 @@ mod tests {
     }
 
     #[test]
+    fn test_independent_memory_allocation_cli() {
+        let options = Options::try_parse_from([
+            "openvmm",
+            "--numa",
+            "vps=[0,1]",
+            "--memory-allocation",
+            "id=boot,size=1G,shared=off,host_numa_node=2",
+            "--memory-allocation",
+            "id=hot,size=2G,kind=dynamic,thp=off",
+            "--virtio-mem",
+            "allocation=hot,requested=128M",
+        ])
+        .unwrap();
+        options.validate_memory_options().unwrap();
+        assert_eq!(options.memory_size(), 1 << 30);
+        let boot = options.memory_allocations[0].to_config().unwrap();
+        let hot = options.memory_allocations[1].to_config().unwrap();
+        assert!(boot.memory.private_memory);
+        assert_eq!(boot.memory.host_numa_node, Some(2));
+        assert!(!hot.memory.private_memory);
+        assert!(!hot.memory.transparent_hugepages);
+        assert_eq!(hot.memory.host_numa_node, None);
+        let device = options.virtio_mem[0].to_config().unwrap();
+        assert_eq!(device.allocation.as_deref(), Some("hot"));
+        assert_eq!(device.capacity, 0);
+        assert!(
+            Options::try_parse_from([
+                "openvmm",
+                "--memory",
+                "1G",
+                "--memory-allocation",
+                "id=x,size=1G",
+            ])
+            .is_err()
+        );
+        let options = Options::try_parse_from([
+            "openvmm",
+            "--numa",
+            "size=1G",
+            "--memory-allocation",
+            "id=x,size=1G",
+        ])
+        .unwrap();
+        assert!(options.validate_memory_options().is_err());
+        assert!(parse_virtio_mem("allocation=x,capacity=1G").is_err());
+    }
+
+    #[test]
+    fn test_virtio_mem_cli() {
+        let options = Options::try_parse_from(["openvmm", "--virtio-mem", "capacity=1G"]).unwrap();
+        let memory = options.virtio_mem[0].to_config().unwrap();
+        assert_eq!(memory.capacity, 1024 * 1024 * 1024);
+        assert_eq!(memory.requested_size, 0);
+        assert_eq!(memory.bus, openvmm_defs::config::VirtioBus::Mmio);
+        let options = Options::try_parse_from([
+            "openvmm",
+            "--virtio-mem",
+            "capacity=1G,requested=512M,bus=pci",
+        ])
+        .unwrap();
+        let memory = options.virtio_mem[0].to_config().unwrap();
+        assert_eq!(memory.requested_size, 512 * 1024 * 1024);
+        assert_eq!(memory.bus, openvmm_defs::config::VirtioBus::Pci);
+        let options = Options::try_parse_from([
+            "openvmm",
+            "--virtio-mem",
+            "allocation=first,requested=128M",
+            "--virtio-mem",
+            "allocation=second,requested=256M",
+        ])
+        .unwrap();
+        let devices = options
+            .virtio_mem
+            .iter()
+            .map(VirtioMemCli::to_config)
+            .collect::<anyhow::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].allocation.as_deref(), Some("first"));
+        assert_eq!(devices[1].allocation.as_deref(), Some("second"));
+        assert_eq!(devices[0].requested_size, 128 << 20);
+        assert_eq!(devices[1].requested_size, 256 << 20);
+        for value in [
+            "capacity=0",
+            "capacity=127M",
+            "capacity=128M,requested=1",
+            "capacity=128M,requested=256M",
+            "capacity=1G,bus=auto",
+            "capacity=1G,bus=vpci",
+        ] {
+            assert!(
+                Options::try_parse_from(["openvmm", "--virtio-mem", value]).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn test_virtio_pmem_args_pcie_port() {
         // Without pcie_port
         let args = VirtioPmemArgs::from_str("/path/to/file").unwrap();
@@ -7047,8 +7313,11 @@ mod tests {
         assert_eq!(n.host_numa_node, Some(0));
         assert!(n.memory.hugepages);
 
-        // Missing size.
-        assert!(parse_numa_node("vps=[0,1]").is_err());
+        // Topology-only nodes are parsed here; size is required at validation
+        // unless independent allocations supply the memory.
+        assert!(parse_numa_node("vps=[0,1]").is_ok());
+        let options = Options::try_parse_from(["openvmm", "--numa", "vps=[0,1]"]).unwrap();
+        assert!(options.validate_memory_options().is_err());
 
         // Bare vps without brackets.
         assert!(parse_numa_node("size=1G,vps=0,1").is_err());

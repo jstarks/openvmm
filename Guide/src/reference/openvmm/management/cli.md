@@ -59,6 +59,50 @@ describes the source definitions.
   --memory size=4G,file=path/to/memory.bin
   --memory size=4G,thp=off
   ```
+* `--memory-allocation id=<ID>,size=<SIZE>[,node=<N>,kind=boot|dynamic,...]`:
+  Declare an independent backing allocation (repeatable). IDs must be unique.
+  `node` is a guest NUMA node index and defaults to 0; `kind` defaults to `boot`.
+  Backing keys are the same as `--memory`, with an independent optional
+  `host_numa_node`. Multiple boot allocations can belong to one guest node,
+  even with different backing policies. GPA layout still follows guest NUMA
+  order; an allocation may span the MMIO hole without sharing its backing
+  with another allocation.
+
+  Explicit allocations conflict with `--memory`, deprecated memory switches,
+  snapshot restore, and size/backing options on `--numa`. Use topology-only
+  nodes such as `--numa vps=[0-3]` instead. With no `--numa`, node 0 is implicit.
+  Dynamic allocations reserve capacity rather than contributing boot RAM and
+  must be referenced by a virtio-mem device. Their supported backing modes are
+  narrower than boot RAM: currently Linux ordinary shared or private anonymous
+  memory, optional THP and host NUMA binding, without file backing, prefetch or
+  explicit hugepages. Private RAM retains the single-mapper restriction.
+  Explicit backing files do not enable the legacy single-file snapshot API.
+
+  ```bash
+  --numa vps=[0-3] \
+    --memory-allocation id=boot,size=2G,node=0,shared=off \
+    --memory-allocation id=hot,size=4G,node=0,kind=dynamic,thp=off \
+    --virtio-mem allocation=hot,requested=512M
+  ```
+* `--virtio-mem allocation=<ID>[,requested=<SIZE>,bus=mmio|pci]`: Present a
+  named dynamic allocation through virtio-mem. Capacity and backing policy come
+  from that allocation, not from boot RAM. Repeat the flag for independently
+  controlled windows on the same or different guest NUMA nodes. Every device
+  must reference a distinct allocation. The compatible
+  `--virtio-mem capacity=<SIZE>[,requested=<SIZE>,bus=mmio|pci]` shorthand adds a
+  dedicated memory-hotplug window on Linux. Capacity must be a nonzero multiple
+  of 128 MiB; the initial requested size defaults to zero and must be a multiple
+  of 2 MiB within capacity. The transport defaults to MMIO. `--memory` still
+  configures ordinary boot RAM, independently of this capacity. Requires a
+  Linux guest with virtio-mem/memory-hotplug support. Multi-node virtio-mem
+  requires ACPI Linux direct boot or UEFI and advertises the allocation's
+  ACPI proximity domain, including nodes with no boot RAM or CPUs.
+  Boot RAM has its own backing policy. Isolation/VTL2, dynamic explicit hugepages, assigned
+  devices, external vhost-user sharing, snapshots, and servicing are unsupported.
+  Resize at runtime through the existing inspection interface by updating the
+  device's `device/worker/requested_size` field in bytes.
+  See [virtio-mem](../../devices/virtio/mem.md) for control paths, reset, and
+  reclaim semantics.
 * `--restore-snapshot <DIR>`: Restore RAM and device state from a snapshot.
   Pass the same boot and device flags used at save time. Uses
   `<DIR>/memory.bin` and conflicts with explicit memory backing files.
@@ -206,6 +250,9 @@ describes the source definitions.
 * `--numa <PARAMS>`: Configure a guest NUMA node (repeatable, one per
   node). Mutually exclusive with `--memory`. Each `--numa` specifies one
   guest NUMA node with its own memory backing and optional VP assignment.
+  This is the legacy one-boot-allocation-per-node shorthand. With
+  `--memory-allocation`, omit size/backing options here and declare only VP
+  assignments; allocations reference these nodes independently.
 
   Supported keys (in addition to all `--memory` keys except `file`):
   * `host_numa_node=<N>` - bind memory allocation to host NUMA node N

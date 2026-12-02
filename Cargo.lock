@@ -6168,6 +6168,7 @@ dependencies = [
  "virt",
  "virt_whp",
  "virtio",
+ "virtio_resources",
  "vm_loader",
  "vm_resource",
  "vm_topology",

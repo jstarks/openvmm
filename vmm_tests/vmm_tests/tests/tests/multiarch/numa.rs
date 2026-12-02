@@ -57,7 +57,7 @@ async fn guest_node_cpulist(agent: &PipetteClient, node: u32) -> anyhow::Result<
 }
 
 /// Read the memory size (in bytes) for a given NUMA node from its meminfo.
-async fn guest_node_mem_bytes(agent: &PipetteClient, node: u32) -> anyhow::Result<u64> {
+pub(super) async fn guest_node_mem_bytes(agent: &PipetteClient, node: u32) -> anyhow::Result<u64> {
     let sh = agent.unix_shell();
     let path = format!("/sys/devices/system/node/node{node}/meminfo");
     let output = sh

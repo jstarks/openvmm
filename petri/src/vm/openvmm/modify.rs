@@ -457,6 +457,11 @@ impl PetriVmConfigOpenVmm {
                 mem.private_memory = false;
             }
         }
+        for allocation in &mut self.config.memory_allocations {
+            if allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot {
+                allocation.memory.private_memory = false;
+            }
+        }
         self
     }
 
@@ -479,6 +484,13 @@ impl PetriVmConfigOpenVmm {
                 mem.hugepages = true;
                 mem.hugepage_size = hugepage_size;
                 mem.private_memory = false;
+            }
+        }
+        for allocation in &mut self.config.memory_allocations {
+            if allocation.kind == openvmm_defs::config::MemoryAllocationKind::Boot {
+                allocation.memory.hugepages = true;
+                allocation.memory.hugepage_size = hugepage_size;
+                allocation.memory.private_memory = false;
             }
         }
         self

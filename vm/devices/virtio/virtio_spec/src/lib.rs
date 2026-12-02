@@ -118,6 +118,7 @@ open_enum::open_enum! {
         P9 = 9,
         RTC = 17,
         VSOCK = 19,
+        MEM = 24,
         FS = 26,
         PMEM = 27,
     }

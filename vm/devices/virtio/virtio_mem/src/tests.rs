@@ -1,0 +1,906 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+#![cfg(target_os = "linux")]
+
+use super::*;
+use membacking::{GuestMemoryBuilder, GuestMemoryManager, RamBackingRequest};
+use memory_range::MemoryRange;
+use pal_async::{DefaultDriver, async_test};
+use pal_event::Event;
+use std::sync::atomic::{AtomicU64, Ordering};
+use virtio::queue::QueueParams;
+use virtio::spec::queue::DescriptorFlags;
+use virtio::test_helpers::*;
+use vmcore::{interrupt::Interrupt, vm_task::SingleDriverBackend};
+
+const BLOCK: u64 = 2 * 1024 * 1024;
+const BASE: u64 = 0x1000_0000;
+const CAPACITY: u64 = 3 * BLOCK;
+
+async fn build(driver: &DefaultDriver, target: u64) -> (GuestMemoryManager, GuestMemory, Device) {
+    let manager = GuestMemoryBuilder::new()
+        .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..BLOCK)]))
+        .add_backing(RamBackingRequest::dynamic(
+            MemoryRange::new(BASE..BASE + CAPACITY),
+            BLOCK,
+        ))
+        .build(BASE + CAPACITY)
+        .await
+        .unwrap();
+    let memory = manager.client().guest_memory().await.unwrap();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let device = Device::new(
+        &source,
+        Arc::new(manager.dynamic_ram()[0].clone()),
+        target,
+        None,
+    )
+    .await
+    .unwrap();
+    (manager, memory, device)
+}
+
+fn request(kind: u16, address: u64, blocks: u16) -> Request {
+    Request {
+        kind: kind.into(),
+        address: address.into(),
+        blocks: blocks.into(),
+        ..Default::default()
+    }
+}
+
+async fn handle(device: &Device, request: &Request) -> Response {
+    Worker {
+        memory: device.memory.clone(),
+        policy: device.policy.clone(),
+    }
+    .handle(request)
+    .await
+}
+
+async fn config_u64(device: &mut Device, offset: u16) -> u64 {
+    let low = VirtioDevice::read_registers_u32(device, offset).await;
+    let high = VirtioDevice::read_registers_u32(device, offset + 4).await;
+    u64::from(low) | (u64::from(high) << 32)
+}
+
+const SIZE_BOUNDARY: u64 = 1 << 32;
+
+struct ConfigRam(AtomicU64);
+
+impl inspect::Inspect for ConfigRam {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        req.respond()
+            .field("plugged_size", self.0.load(Ordering::Relaxed));
+    }
+}
+
+#[async_trait::async_trait]
+impl RamControl for ConfigRam {
+    fn base(&self) -> u64 {
+        BASE
+    }
+    fn size(&self) -> u64 {
+        2 * SIZE_BOUNDARY
+    }
+    fn block_size(&self) -> u64 {
+        BLOCK
+    }
+    async fn plug(&self, _address: u64, len: u64) -> Result<(), RamError> {
+        self.0.fetch_add(len, Ordering::Relaxed);
+        Ok(())
+    }
+    async fn unplug(&self, _address: u64, len: u64) -> Result<(), RamError> {
+        self.0.fetch_sub(len, Ordering::Relaxed);
+        Ok(())
+    }
+    async fn unplug_all(&self) -> Result<(), RamError> {
+        self.0.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+    async fn state(&self, address: u64, len: u64) -> Result<RamState, RamError> {
+        let end = BASE + self.0.load(Ordering::Relaxed);
+        Ok(if address >= end {
+            RamState::Unplugged
+        } else if address + len <= end {
+            RamState::Plugged
+        } else {
+            RamState::Mixed
+        })
+    }
+    async fn plugged_size(&self) -> Result<u64, RamError> {
+        Ok(self.0.load(Ordering::Relaxed))
+    }
+}
+
+async fn config_device(driver: &DefaultDriver) -> (Device, Arc<ConfigRam>, Worker) {
+    let memory = Arc::new(ConfigRam(AtomicU64::new(SIZE_BOUNDARY - BLOCK)));
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let device = Device::new(&source, memory.clone(), memory.size(), None)
+        .await
+        .unwrap();
+    let worker = Worker {
+        memory: device.memory.clone(),
+        policy: device.policy.clone(),
+    };
+    (device, memory, worker)
+}
+
+async fn transport_u32(
+    transport: &mut impl chipset_device::mmio::MmioIntercept,
+    address: u64,
+) -> u32 {
+    use chipset_device::io::IoResult;
+    let mut bytes = [0; 4];
+    match transport.mmio_read(address, &mut bytes) {
+        IoResult::Ok => {}
+        IoResult::Defer(token) => token.read_future(&mut bytes).await.unwrap(),
+        result => panic!("configuration read failed: {result:?}"),
+    }
+    u32::from_le_bytes(bytes)
+}
+
+async fn enable_config_notifications(
+    transport: &mut (impl chipset_device::mmio::MmioIntercept + chipset_device::poll_device::PollDevice),
+    status: u64,
+) {
+    use chipset_device::io::IoResult;
+    use std::future::{Future, poll_fn};
+
+    let token = match transport.mmio_write(status, &0x0fu32.to_le_bytes()) {
+        IoResult::Defer(token) => token,
+        result => panic!("expected deferred DRIVER_OK, got {result:?}"),
+    };
+    let mut completion = std::pin::pin!(token.write_future());
+    poll_fn(|cx| {
+        transport.poll_device(cx);
+        completion.as_mut().poll(cx)
+    })
+    .await
+    .unwrap();
+}
+
+async fn verify_plugged_size_generation(
+    transport: &mut (impl chipset_device::mmio::MmioIntercept + chipset_device::poll_device::PollDevice),
+    config: u64,
+    (generation, shift): (u64, u32),
+    memory: &ConfigRam,
+    worker: &Worker,
+) {
+    let before = transport_u32(transport, generation).await >> shift & 0xff;
+    assert_eq!(
+        transport_u32(transport, config + 40).await,
+        (SIZE_BOUNDARY - BLOCK) as u32
+    );
+    memory.0.store(SIZE_BOUNDARY, Ordering::Relaxed);
+    assert_eq!(transport_u32(transport, config + 44).await, 1);
+    assert_ne!(
+        transport_u32(transport, generation).await >> shift & 0xff,
+        before,
+        "a size refresh must invalidate a torn read without transport polling"
+    );
+
+    for (request, expected) in [
+        (None, SIZE_BOUNDARY),
+        (
+            Some(request(0, BASE + SIZE_BOUNDARY, 1)),
+            SIZE_BOUNDARY + BLOCK,
+        ),
+        (Some(request(1, BASE + SIZE_BOUNDARY, 1)), SIZE_BOUNDARY),
+        (Some(request(2, 0, 0)), 0),
+    ] {
+        let before = transport_u32(transport, generation).await >> shift & 0xff;
+        if let Some(request) = request {
+            assert_eq!(worker.handle(&request).await.status.get(), ACK);
+            assert_ne!(
+                transport_u32(transport, generation).await >> shift & 0xff,
+                before,
+                "request completion must change generation before another config read"
+            );
+        }
+        let before = transport_u32(transport, generation).await >> shift & 0xff;
+        let low = transport_u32(transport, config + 40).await;
+        let high = transport_u32(transport, config + 44).await;
+        assert_eq!(u64::from(low) | u64::from(high) << 32, expected);
+        assert_eq!(
+            transport_u32(transport, generation).await >> shift & 0xff,
+            before
+        );
+    }
+    transport.poll_device(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+}
+
+#[async_test]
+async fn plugged_size_versions_mmio_reads_and_requests_without_interrupts(driver: DefaultDriver) {
+    use vmcore::{device_state::ChangeDeviceState, line_interrupt::LineInterrupt};
+    let (device, memory, worker) = config_device(&driver).await;
+    let mut transport = virtio::transport::VirtioMmioDevice::new(
+        Box::new(device),
+        &driver,
+        GuestMemory::empty(),
+        LineInterrupt::detached(),
+        None,
+        0,
+        0x1000,
+    )
+    .unwrap();
+    enable_config_notifications(&mut transport, 112).await;
+    verify_plugged_size_generation(&mut transport, 0x100, (0xfc, 0), &memory, &worker).await;
+    assert_eq!(transport_u32(&mut transport, 96).await, 0);
+    transport.teardown().await;
+}
+
+#[async_test]
+async fn plugged_size_versions_pci_reads_and_requests_without_interrupts(driver: DefaultDriver) {
+    use chipset_device::{
+        mmio::ExternallyManagedMmioIntercepts,
+        pci::{ByteEnabledDwordWrite, PciConfigSpace},
+    };
+    use vmcore::{device_state::ChangeDeviceState, line_interrupt::LineInterrupt};
+    const BAR: u64 = 0x10000;
+    let (device, memory, worker) = config_device(&driver).await;
+    let mut transport = virtio::transport::VirtioPciDevice::new(
+        Box::new(device),
+        &driver,
+        GuestMemory::empty(),
+        virtio::PciInterruptModel::IntX(pci_core::PciInterruptPin::IntA, LineInterrupt::detached()),
+        None,
+        &mut ExternallyManagedMmioIntercepts,
+        None,
+    )
+    .unwrap();
+    transport
+        .pci_cfg_write(
+            0x10,
+            ByteEnabledDwordWrite::with_all_bytes_enabled(BAR as u32),
+        )
+        .unwrap();
+    transport
+        .pci_cfg_write(4, ByteEnabledDwordWrite::with_all_bytes_enabled(2))
+        .unwrap();
+    enable_config_notifications(&mut transport, BAR + 20).await;
+    verify_plugged_size_generation(&mut transport, BAR + 64, (BAR + 20, 8), &memory, &worker).await;
+    assert_eq!(transport_u32(&mut transport, BAR + 60).await, 0);
+    transport.teardown().await;
+}
+
+#[async_test]
+async fn resource_uses_runtime_ram_resolver(driver: DefaultDriver) {
+    use virtio::resolve::VirtioResolveInput;
+    use virtio_resources::mem::VirtioMemHandle;
+    use vm_resource::{IntoResource, ResourceResolver, kind::RamControlHandle};
+
+    let (manager, _memory, _device) = build(&driver, BLOCK).await;
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let resource = || {
+        VirtioMemHandle {
+            memory: RamControlHandle { id: "hot".into() }.into_resource(),
+            proximity_domain: Some(3),
+            requested_size: BLOCK,
+        }
+        .into_resource()
+    };
+    let mut resolver = ResourceResolver::new();
+    resolver.add_async_resolver(resolver::VirtioMemResolver);
+    assert!(
+        resolver
+            .resolve(
+                resource(),
+                VirtioResolveInput {
+                    driver_source: &source
+                }
+            )
+            .await
+            .is_err()
+    );
+    resolver.add_resolver(membacking::DynamicRamResolver::new(vec![(
+        "hot".into(),
+        manager.dynamic_ram()[0].clone(),
+    )]));
+    assert!(
+        resolver
+            .resolve(
+                VirtioMemHandle {
+                    memory: RamControlHandle {
+                        id: "missing".into()
+                    }
+                    .into_resource(),
+                    proximity_domain: None,
+                    requested_size: 0,
+                }
+                .into_resource(),
+                VirtioResolveInput {
+                    driver_source: &source
+                }
+            )
+            .await
+            .is_err()
+    );
+    let mut device = resolver
+        .resolve(
+            resource(),
+            VirtioResolveInput {
+                driver_source: &source,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(device.0.read_registers_u32(0).await, BLOCK as u32);
+    assert_eq!(device.0.read_registers_u32(48).await, BLOCK as u32);
+    assert_eq!(device.0.read_registers_u32(8).await & 0xffff, 3);
+    assert_ne!(
+        device.0.traits().device_features.device_specific_low() & ACPI_PXM,
+        0
+    );
+}
+
+#[async_test]
+async fn plug_unplug_state_and_target_admission(driver: DefaultDriver) {
+    let (_manager, _memory, mut device) = build(&driver, 2 * BLOCK).await;
+    assert_eq!(
+        device.traits().device_features.device_specific_low() & ACPI_PXM,
+        0
+    );
+    assert_eq!(config_u64(&mut device, 0).await, BLOCK);
+    assert_eq!(config_u64(&mut device, 16).await, BASE);
+    assert_eq!(config_u64(&mut device, 24).await, CAPACITY);
+    assert_eq!(config_u64(&mut device, 32).await, CAPACITY);
+    assert_eq!(
+        handle(&device, &request(0, BASE, 2)).await.status.get(),
+        ACK
+    );
+    assert_eq!(config_u64(&mut device, 40).await, 2 * BLOCK);
+    assert_eq!(
+        handle(&device, &request(0, BASE + 2 * BLOCK, 1))
+            .await
+            .status
+            .get(),
+        NACK
+    );
+    assert_eq!(
+        handle(&device, &request(0, BASE, 1)).await.status.get(),
+        ERROR
+    );
+    let mixed = handle(&device, &request(3, BASE, 3)).await;
+    assert_eq!(mixed.status.get(), ACK);
+    assert_eq!(mixed.state.get(), 2);
+    assert_eq!(
+        handle(&device, &request(1, BASE, 1)).await.status.get(),
+        ACK
+    );
+    assert_eq!(handle(&device, &request(3, BASE, 1)).await.state.get(), 1);
+    assert_eq!(
+        handle(&device, &request(3, BASE + BLOCK, 1))
+            .await
+            .state
+            .get(),
+        0
+    );
+    assert_eq!(
+        handle(&device, &request(2, u64::MAX, 0)).await.status.get(),
+        ACK
+    );
+    assert_eq!(config_u64(&mut device, 40).await, 0);
+}
+
+#[async_test]
+async fn locked_unplug_returns_busy_without_changing_contents(driver: DefaultDriver) {
+    let (_manager, memory, device) = build(&driver, BLOCK).await;
+    assert_eq!(
+        handle(&device, &request(0, BASE, 1)).await.status.get(),
+        ACK
+    );
+    memory.write_plain(BASE, &123u64).unwrap();
+    let held = memory
+        .lock_kernel_gpns(guestmem::AccessType::Read, &[BASE / 4096])
+        .unwrap();
+    assert_eq!(
+        handle(&device, &request(1, BASE, 1)).await.status.get(),
+        BUSY
+    );
+    assert_eq!(handle(&device, &request(2, 0, 0)).await.status.get(), BUSY);
+    assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 123);
+    assert_eq!(device.memory.plugged_size().await.unwrap(), BLOCK);
+    drop(held);
+    assert_eq!(
+        handle(&device, &request(1, BASE, 1)).await.status.get(),
+        ACK
+    );
+}
+
+#[async_test]
+async fn independent_windows_do_not_share_plug_state_or_reset_effects(driver: DefaultDriver) {
+    let other_base = BASE + 8 * BLOCK;
+    let manager = GuestMemoryBuilder::new()
+        .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..BLOCK)]))
+        .add_backing(RamBackingRequest::dynamic(
+            MemoryRange::new(BASE..BASE + CAPACITY),
+            BLOCK,
+        ))
+        .add_backing(RamBackingRequest::dynamic(
+            MemoryRange::new(other_base..other_base + CAPACITY),
+            BLOCK,
+        ))
+        .build(other_base + CAPACITY)
+        .await
+        .unwrap();
+    let memory = manager.client().guest_memory().await.unwrap();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let mut first = Device::new(
+        &source,
+        Arc::new(manager.dynamic_ram()[0].clone()),
+        BLOCK,
+        Some(0),
+    )
+    .await
+    .unwrap();
+    let mut second = Device::new(
+        &source,
+        Arc::new(manager.dynamic_ram()[1].clone()),
+        BLOCK,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(handle(&first, &request(0, BASE, 1)).await.status.get(), ACK);
+    assert_eq!(
+        handle(&second, &request(0, other_base, 1))
+            .await
+            .status
+            .get(),
+        ACK
+    );
+    memory.write_plain(BASE, &11u64).unwrap();
+    memory.write_plain(other_base, &22u64).unwrap();
+    VirtioDevice::reset(&mut first).await;
+    assert_eq!(config_u64(&mut first, 40).await, BLOCK);
+    assert_eq!(config_u64(&mut second, 40).await, BLOCK);
+    assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 11);
+    let held = memory
+        .lock_user_gpns(guestmem::AccessType::Read, &[other_base / 4096])
+        .unwrap();
+    assert_eq!(handle(&first, &request(2, 0, 0)).await.status.get(), ACK);
+    assert_eq!(config_u64(&mut first, 40).await, 0);
+    assert_eq!(config_u64(&mut second, 40).await, BLOCK);
+    assert_eq!(memory.read_plain::<u64>(other_base).unwrap(), 22);
+    assert_eq!(
+        handle(&first, &request(1, other_base, 1))
+            .await
+            .status
+            .get(),
+        ERROR
+    );
+    assert_eq!(handle(&second, &request(2, 0, 0)).await.status.get(), BUSY);
+    drop(held);
+    manager.reset_dynamic_ram().await.unwrap();
+    assert_eq!(config_u64(&mut second, 40).await, 0);
+}
+
+#[async_test]
+async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDriver) {
+    let (manager, memory, mut device) = build(&driver, BLOCK).await;
+    assert_eq!(
+        handle(&device, &request(0, BASE, 1)).await.status.get(),
+        ACK
+    );
+    memory.write_plain(BASE, &123u64).unwrap();
+    VirtioDevice::reset(&mut device).await;
+    assert_eq!(config_u64(&mut device, 40).await, BLOCK);
+    assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 123);
+    manager.reset_dynamic_ram().await.unwrap();
+    assert_eq!(config_u64(&mut device, 40).await, 0);
+    assert_eq!(config_u64(&mut device, 48).await, BLOCK);
+}
+
+#[async_test]
+async fn malformed_ranges_and_unknown_commands_have_no_side_effects(driver: DefaultDriver) {
+    let (_manager, _memory, device) = build(&driver, CAPACITY).await;
+    for (kind, address, blocks) in [
+        (99, BASE, 1),
+        (0, BASE + 1, 1),
+        (0, BASE, 0),
+        (0, BASE - BLOCK, 1),
+        (1, BASE + CAPACITY, 1),
+        (3, u64::MAX, 1),
+        (0, BASE, u16::MAX),
+    ] {
+        assert_eq!(
+            handle(&device, &request(kind, address, blocks))
+                .await
+                .status
+                .get(),
+            ERROR
+        );
+        assert_eq!(device.memory.plugged_size().await.unwrap(), 0);
+    }
+    let mut padded = request(0, BASE, 1);
+    padded.padding.fill(0xff);
+    padded.padding2.fill(0xff);
+    assert_eq!(handle(&device, &padded).await.status.get(), ACK);
+}
+
+#[async_test]
+async fn lower_target_blocks_regrowth_without_forcing_unplug(driver: DefaultDriver) {
+    let (_manager, _memory, mut device) = build(&driver, 2 * BLOCK).await;
+    assert_eq!(
+        handle(&device, &request(0, BASE, 2)).await.status.get(),
+        ACK
+    );
+    device.set_requested_size(BLOCK).unwrap();
+    assert_eq!(config_u64(&mut device, 40).await, 2 * BLOCK);
+    assert_eq!(config_u64(&mut device, 48).await, BLOCK);
+    assert_eq!(
+        handle(&device, &request(0, BASE + 2 * BLOCK, 1))
+            .await
+            .status
+            .get(),
+        NACK
+    );
+    assert_eq!(
+        handle(&device, &request(1, BASE, 1)).await.status.get(),
+        ACK
+    );
+    assert_eq!(
+        handle(&device, &request(0, BASE, 1)).await.status.get(),
+        NACK
+    );
+    device.set_requested_size(0).unwrap();
+    VirtioDevice::write_registers_u32(&mut device, 48, CAPACITY as u32).await;
+    assert!(device.set_requested_size(1).is_err());
+    assert!(device.set_requested_size(CAPACITY + BLOCK).is_err());
+    assert_eq!(config_u64(&mut device, 48).await, 0);
+    assert_eq!(handle(&device, &request(2, 0, 0)).await.status.get(), ACK);
+}
+
+#[async_test]
+async fn inspect_control_resizes_a_running_queue_and_reports_owner_state(driver: DefaultDriver) {
+    let (manager, memory, mut device) = build(&driver, 0).await;
+    inspect::update(
+        "worker/requested_size",
+        &(2 * BLOCK).to_string(),
+        &mut device,
+    )
+    .await
+    .unwrap();
+    let mut guest = QueueGuest::new(memory);
+    device
+        .start_queue(0, guest.resources(), &split_features(&device), None)
+        .await
+        .unwrap();
+    guest.submit(&request(0, BASE, 2), 24, 10);
+    assert_eq!(guest.completion(&driver).await, (ACK, 10));
+    inspect::update("worker/requested_size", &BLOCK.to_string(), &mut device)
+        .await
+        .unwrap();
+    assert_eq!(device.memory.plugged_size().await.unwrap(), 2 * BLOCK);
+    guest.submit(&request(0, BASE + 2 * BLOCK, 1), 24, 10);
+    assert_eq!(guest.completion(&driver).await, (NACK, 10));
+    assert!(
+        inspect::update("worker/requested_size", "1", &mut device)
+            .await
+            .is_err()
+    );
+    assert!(
+        inspect::update("worker/requested_size", "invalid", &mut device)
+            .await
+            .is_err()
+    );
+    let mut actual = inspect::inspect("memory/plugged_size", &mut device);
+    actual.resolve().await;
+    assert_eq!(actual.results().to_string(), (2 * BLOCK).to_string());
+    device.stop_queue(0).await;
+    manager.reset_dynamic_ram().await.unwrap();
+    let mut actual = inspect::inspect("memory/plugged_size", &mut device);
+    actual.resolve().await;
+    assert_eq!(actual.results().to_string(), "0");
+    assert_eq!(device.policy.lock().requested_size, BLOCK);
+}
+
+#[async_test]
+async fn inspect_control_notifies_the_transport_without_active_queues(driver: DefaultDriver) {
+    use chipset_device::{mmio::MmioIntercept, poll_device::PollDevice};
+    use virtio::transport::VirtioMmioDevice;
+    use vmcore::line_interrupt::LineInterrupt;
+
+    fn read(device: &mut VirtioMmioDevice, offset: u64) -> u32 {
+        let mut bytes = [0; 4];
+        device.mmio_read(offset, &mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
+    }
+
+    fn poll(device: &mut VirtioMmioDevice) {
+        device.poll_device(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+    }
+
+    let (_manager, memory, device) = build(&driver, 0).await;
+    let policy = device.policy.clone();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let mut transport = VirtioMmioDevice::new(
+        Box::new(device),
+        &source.simple(),
+        memory,
+        LineInterrupt::detached(),
+        None,
+        0,
+        0x1000,
+    )
+    .unwrap();
+    inspect::update(
+        "device/worker/requested_size",
+        &BLOCK.to_string(),
+        &mut transport,
+    )
+    .await
+    .unwrap();
+    poll(&mut transport);
+    assert_eq!(read(&mut transport, 0xfc), 1);
+    assert_eq!(read(&mut transport, 96), 0);
+    assert_eq!(policy.lock().requested_size, BLOCK);
+    enable_config_notifications(&mut transport, 112).await;
+    inspect::update(
+        "device/worker/requested_size",
+        &BLOCK.to_string(),
+        &mut transport,
+    )
+    .await
+    .unwrap();
+    assert!(
+        inspect::update("device/worker/requested_size", "1", &mut transport)
+            .await
+            .is_err()
+    );
+    poll(&mut transport);
+    assert_eq!(read(&mut transport, 0xfc), 1);
+    assert_eq!(read(&mut transport, 96), 0);
+    assert_eq!(transport_u32(&mut transport, 0x130).await, BLOCK as u32);
+    inspect::update("device/worker/requested_size", "0", &mut transport)
+        .await
+        .unwrap();
+    assert_eq!(read(&mut transport, 0xfc), 2);
+    poll(&mut transport);
+    assert_eq!(read(&mut transport, 96), 2);
+    vmcore::device_state::ChangeDeviceState::reset(&mut transport).await;
+    assert_eq!(read(&mut transport, 0xfc), 2);
+    assert_eq!(policy.lock().requested_size, 0);
+    assert_eq!(transport_u32(&mut transport, 0x130).await, 0);
+    inspect::update(
+        "device/worker/requested_size",
+        &BLOCK.to_string(),
+        &mut transport,
+    )
+    .await
+    .unwrap();
+    poll(&mut transport);
+    assert_eq!(read(&mut transport, 0xfc), 3);
+    assert_eq!(read(&mut transport, 96), 0);
+    assert_eq!(policy.lock().requested_size, BLOCK);
+}
+
+struct QueueGuest {
+    memory: GuestMemory,
+    kick: Event,
+    interrupt: Event,
+    avail: u16,
+    used: u16,
+}
+
+impl QueueGuest {
+    fn new(memory: GuestMemory) -> Self {
+        init_avail_ring(&memory, 0x2000);
+        init_used_ring(&memory, 0x3000);
+        Self {
+            memory,
+            kick: Event::new(),
+            interrupt: Event::new(),
+            avail: 0,
+            used: 0,
+        }
+    }
+
+    fn resources(&self) -> QueueResources {
+        QueueResources {
+            params: QueueParams {
+                size: 8,
+                enable: true,
+                desc_addr: 0x1000,
+                avail_addr: 0x2000,
+                used_addr: 0x3000,
+            },
+            notify: Interrupt::from_event(self.interrupt.clone()),
+            event: self.kick.clone(),
+            guest_memory: self.memory.clone(),
+        }
+    }
+
+    fn submit(&mut self, request: &Request, request_len: u32, response_len: u32) {
+        self.memory.write_at(0x4000, request.as_bytes()).unwrap();
+        self.memory.write_at(0x5000, &[0xff; 10]).unwrap();
+        write_descriptor(
+            &self.memory,
+            0x1000,
+            0,
+            0x4000,
+            request_len,
+            DescriptorFlags::new().with_next(true),
+            1,
+        );
+        write_descriptor(
+            &self.memory,
+            0x1000,
+            1,
+            0x5000,
+            response_len,
+            DescriptorFlags::new().with_write(true),
+            0,
+        );
+        make_available(&self.memory, 0x2000, 8, 0, &mut self.avail);
+        self.kick.signal();
+    }
+
+    async fn completion(&mut self, driver: &DefaultDriver) -> (u16, u32) {
+        let (_, len) = wait_for_used(
+            driver,
+            &self.interrupt,
+            &self.memory,
+            0x3000,
+            8,
+            &mut self.used,
+        )
+        .await;
+        (self.memory.read_plain::<u16>(0x5000).unwrap(), len)
+    }
+}
+
+fn split_features(device: &Device) -> VirtioDeviceFeatures {
+    device
+        .traits()
+        .device_features
+        .with_version_1(true)
+        .with_ring_packed(false)
+        .with_ring_event_idx(false)
+}
+
+#[async_test]
+async fn descriptor_validation_and_queue_restart(driver: DefaultDriver) {
+    let (_manager, memory, mut device) = build(&driver, BLOCK).await;
+    let mut guest = QueueGuest::new(memory);
+    let features = split_features(&device);
+    assert!(
+        device
+            .start_queue(0, guest.resources(), &VirtioDeviceFeatures::new(), None)
+            .await
+            .is_err()
+    );
+    device
+        .start_queue(0, guest.resources(), &features, None)
+        .await
+        .unwrap();
+    guest.submit(&request(0, BASE, 1), 8, 10);
+    assert_eq!(guest.completion(&driver).await, (ERROR, 10));
+    assert_eq!(device.memory.plugged_size().await.unwrap(), 0);
+    guest.submit(&request(0, BASE, 1), 24, 0);
+    assert_eq!(guest.completion(&driver).await.1, 0);
+    assert_eq!(device.memory.plugged_size().await.unwrap(), 0);
+    let state = device.stop_queue(0).await;
+    device
+        .start_queue(0, guest.resources(), &features, state)
+        .await
+        .unwrap();
+    guest.submit(&request(0, BASE, 1), 24, 10);
+    assert_eq!(guest.completion(&driver).await, (ACK, 10));
+    assert_eq!(device.memory.plugged_size().await.unwrap(), BLOCK);
+    device.stop_queue(0).await;
+}
+
+#[async_test]
+async fn queue_stop_finishes_an_accepted_unplug(driver: DefaultDriver) {
+    use guestmem::cached::with_access;
+    use pal_async::timer::PolledTimer;
+    use std::{sync::mpsc, time::Duration};
+    let (_manager, memory, mut device) = build(&driver, BLOCK).await;
+    assert_eq!(
+        handle(&device, &request(0, BASE, 1)).await.status.get(),
+        ACK
+    );
+    memory.write_plain(BASE, &123u64).unwrap();
+    let mut cache = memory.cache_range(BASE, 8);
+    let (entered_send, entered_recv) = mpsc::channel();
+    let (release_send, release_recv) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        with_access(|scope| {
+            let access = cache.access(scope);
+            assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+            entered_send.send(()).unwrap();
+            release_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+        });
+    });
+    entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut guest = QueueGuest::new(memory.clone());
+    device
+        .start_queue(0, guest.resources(), &split_features(&device), None)
+        .await
+        .unwrap();
+    guest.submit(&request(1, BASE, 1), 24, 10);
+    let mut timer = PolledTimer::new(&driver);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match memory.lock_user_gpns(guestmem::AccessType::Read, &[BASE / 4096]) {
+            Ok(lock) => drop(lock),
+            Err(_) => break,
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "unplug was not admitted"
+        );
+        timer.sleep(Duration::from_millis(1)).await;
+    }
+    let (_, ()) = futures::join!(device.stop_queue(0), async {
+        timer.sleep(Duration::from_millis(10)).await;
+        assert_eq!(read_used_idx(&memory, 0x3000), 0);
+        release_send.send(()).unwrap();
+    });
+    reader.join().unwrap();
+    assert_eq!(guest.completion(&driver).await, (ACK, 10));
+    assert_eq!(device.memory.plugged_size().await.unwrap(), 0);
+}
+
+#[async_test]
+async fn backing_failure_reports_error_and_preserves_last_config_snapshot(driver: DefaultDriver) {
+    struct FailingRam(std::sync::atomic::AtomicBool);
+    impl inspect::Inspect for FailingRam {
+        fn inspect(&self, req: inspect::Request<'_>) {
+            req.respond().field("failed", "test backing failure");
+        }
+    }
+    #[async_trait::async_trait]
+    impl RamControl for FailingRam {
+        fn base(&self) -> u64 {
+            BASE
+        }
+        fn size(&self) -> u64 {
+            CAPACITY
+        }
+        fn block_size(&self) -> u64 {
+            BLOCK
+        }
+        async fn plug(&self, _address: u64, _len: u64) -> Result<(), RamError> {
+            Err(RamError::Failed("test backing failure".into()))
+        }
+        async fn unplug(&self, _address: u64, _len: u64) -> Result<(), RamError> {
+            Err(RamError::Failed("test backing failure".into()))
+        }
+        async fn unplug_all(&self) -> Result<(), RamError> {
+            Err(RamError::Failed("test backing failure".into()))
+        }
+        async fn state(&self, _address: u64, _len: u64) -> Result<RamState, RamError> {
+            Err(RamError::Failed("test backing failure".into()))
+        }
+        async fn plugged_size(&self) -> Result<u64, RamError> {
+            if self.0.swap(false, Ordering::Relaxed) {
+                Ok(BLOCK)
+            } else {
+                Err(RamError::Failed("test backing failure".into()))
+            }
+        }
+    }
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let mut device = Device::new(
+        &source,
+        Arc::new(FailingRam(std::sync::atomic::AtomicBool::new(true))),
+        BLOCK,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        VirtioDevice::read_registers_u32(&mut device, 40).await,
+        BLOCK as u32
+    );
+    assert!(device.policy.lock().failed.is_some());
+    assert_eq!(
+        handle(&device, &request(3, BASE, 1)).await.status.get(),
+        ERROR
+    );
+}

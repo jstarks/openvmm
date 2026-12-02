@@ -98,6 +98,9 @@ pub struct AcpiTablesBuilder<'a, T: AcpiTopology> {
     pub processor_topology: &'a ProcessorTopology<T>,
     /// The memory layout of the VM.
     pub mem_layout: &'a MemoryLayout,
+    /// Reserved dynamic windows and guest proximity domains. These are SRAT
+    /// hotplug affinities, not firmware-enumerated boot RAM.
+    pub hotplug_memory: &'a [vm_topology::memory::MemoryRangeWithNode],
     /// The cache topology of the VM.
     ///
     /// If and only if this is set, then the PPTT table will be generated.
@@ -492,6 +495,17 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 )
                 .as_bytes(),
             );
+        }
+        for range in self.hotplug_memory {
+            let mut affinity = acpi_spec::srat::SratMemory::new(
+                range.range.start(),
+                range.range.len(),
+                range.vnode,
+            );
+            affinity.flags = (acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                | acpi_spec::srat::SratMemoryFlags::HOT_PLUGGABLE.0)
+                .into();
+            srat_extra.extend_from_slice(affinity.as_bytes());
         }
         for gi in self.generic_initiators {
             srat_extra.extend_from_slice(
@@ -1513,6 +1527,7 @@ mod test {
         AcpiTablesBuilder {
             processor_topology,
             mem_layout,
+            hotplug_memory: &[],
             cache_topology: None,
             pcie_host_bridges,
             slit_info: None,
@@ -1527,6 +1542,53 @@ mod test {
                 iommu: None,
             },
         }
+    }
+
+    #[test]
+    fn srat_dynamic_only_node_has_hotplug_affinity_not_boot_ram() {
+        let memory = new_mem();
+        let topology = TopologyBuilder::new_x86().build(2).unwrap();
+        let bridges = vec![];
+        let hotplug = [vm_topology::memory::MemoryRangeWithNode {
+            range: MemoryRange::new(2 * TB..2 * TB + GB),
+            vnode: 7,
+        }];
+        let mut builder = new_builder(&memory, &topology, &bridges);
+        builder.hotplug_memory = &hotplug;
+        let srat = builder.build_srat();
+        let mut found = false;
+        acpi_spec::srat::parse_srat(
+            &srat,
+            |_| {},
+            |range| {
+                if u32::from(range.proximity_domain) == 7 {
+                    assert_eq!(
+                        u32::from(range.flags),
+                        acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                            | acpi_spec::srat::SratMemoryFlags::HOT_PLUGGABLE.0
+                    );
+                    assert_eq!(
+                        (u64::from(u32::from(range.high_address)) << 32)
+                            | u64::from(u32::from(range.low_address)),
+                        2 * TB
+                    );
+                    found = true;
+                } else {
+                    assert_eq!(
+                        u32::from(range.flags),
+                        acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                    );
+                }
+            },
+        )
+        .unwrap();
+        assert!(found);
+        assert!(
+            memory
+                .ram()
+                .iter()
+                .all(|range| !range.range.overlaps(&hotplug[0].range))
+        );
     }
 
     #[test]
@@ -1728,6 +1790,7 @@ mod test {
         AcpiTablesBuilder {
             processor_topology,
             mem_layout,
+            hotplug_memory: &[],
             cache_topology: None,
             pcie_host_bridges,
             slit_info: None,
@@ -1897,6 +1960,7 @@ mod test {
         AcpiTablesBuilder {
             processor_topology,
             mem_layout,
+            hotplug_memory: &[],
             cache_topology: None,
             pcie_host_bridges,
             slit_info: None,

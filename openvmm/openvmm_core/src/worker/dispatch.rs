@@ -460,6 +460,7 @@ pub(crate) struct InitializedVm {
     gm: GuestMemory,
     cfg: Manifest,
     mem_layout: MemoryLayout,
+    hotplug_memory: Vec<vm_topology::memory::MemoryRangeWithNode>,
     resolved_pcie_root_complex_ranges: Vec<ResolvedPcieRootComplexRanges>,
     virtio_mmio_region: MemoryRange,
     chipset_mmio: ChipsetMmioRanges,
@@ -899,6 +900,7 @@ struct LoadedVmInner {
     numa_cfg: NumaTopology,
     memory_allocations: Vec<openvmm_defs::config::MemoryAllocationConfig>,
     mem_layout: MemoryLayout,
+    hotplug_memory: Vec<vm_topology::memory::MemoryRangeWithNode>,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
     vmbus_redirect: bool,
@@ -1366,6 +1368,22 @@ impl InitializedVm {
         let virtio_mmio_region = resolved_layout.virtio_mmio_region;
         let chipset_mmio = resolved_layout.chipset_mmio;
         let virtio_mem_ranges = resolved_layout.virtio_mem_ranges;
+        let hotplug_memory: Vec<_> = cfg
+            .virtio_mem
+            .iter()
+            .zip(&virtio_mem_ranges)
+            .map(|(device, &range)| {
+                let allocation = cfg
+                    .memory_allocations
+                    .iter()
+                    .find(|allocation| Some(&allocation.id) == device.allocation.as_ref())
+                    .expect("validated dynamic allocation");
+                vm_topology::memory::MemoryRangeWithNode {
+                    range,
+                    vnode: allocation.vnode,
+                }
+            })
+            .collect();
 
         // Combine the IOMMU RC configs with the MMIO ranges from the layout
         // engine into the resolved per-instance resources. A VM has at most one
@@ -1590,7 +1608,7 @@ impl InitializedVm {
             .build(max_addr)
             .await
             .context("failed to build guest memory")?;
-        for config in &cfg.virtio_mem {
+        for (config, affinity) in cfg.virtio_mem.iter().zip(&hotplug_memory) {
             cfg.virtio_devices.push((
                 config.bus,
                 virtio_resources::mem::VirtioMemHandle {
@@ -1602,7 +1620,10 @@ impl InitializedVm {
                             .clone(),
                     }
                     .into_resource(),
-                    proximity_domain: None,
+                    proximity_domain: acpi_memory.then(|| {
+                        u16::try_from(affinity.vnode)
+                            .expect("validated virtio-mem proximity domain")
+                    }),
                     requested_size: config.requested_size,
                 }
                 .into_resource(),
@@ -1681,6 +1702,7 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
+            hotplug_memory,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_region,
             chipset_mmio,
@@ -1712,6 +1734,7 @@ impl InitializedVm {
             gm,
             cfg,
             mem_layout,
+            hotplug_memory,
             resolved_pcie_root_complex_ranges,
             virtio_mmio_region,
             chipset_mmio,
@@ -1902,6 +1925,7 @@ impl InitializedVm {
                         let acpi_tables_builder = AcpiTablesBuilder {
                             processor_topology: &processor_topology,
                             mem_layout: &mem_layout,
+                            hotplug_memory: &hotplug_memory,
                             cache_topology: None,
                             pcie_host_bridges: &Vec::new(),
                             slit_info: pcat_slit_info.as_ref(),
@@ -3324,6 +3348,7 @@ impl InitializedVm {
                 numa_cfg: cfg.numa,
                 memory_allocations: cfg.memory_allocations,
                 mem_layout,
+                hotplug_memory,
                 processor_topology,
                 vmbus_redirect,
                 input_distributor,
@@ -3434,6 +3459,7 @@ impl LoadedVmInner {
         let acpi_builder = AcpiTablesBuilder {
             processor_topology: &self.processor_topology,
             mem_layout: &self.mem_layout,
+            hotplug_memory: &self.hotplug_memory,
             cache_topology: cache_topology.as_ref(),
             pcie_host_bridges: &self.pcie_host_bridges,
             slit_info: slit_info.as_ref(),

@@ -2850,6 +2850,7 @@ async fn new_underhill_vm(
                     let acpi_builder = AcpiTablesBuilder {
                         processor_topology: &processor_topology,
                         mem_layout: &mem_layout,
+                        hotplug_memory: &[],
                         cache_topology: None,
                         pcie_host_bridges: &vec![],
                         slit_info: None,

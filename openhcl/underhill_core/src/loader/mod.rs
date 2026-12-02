@@ -265,6 +265,7 @@ fn load_linux(params: LoadLinuxParams<'_>) -> Result<VpContext, Error> {
     let acpi_builder = AcpiTablesBuilder {
         processor_topology,
         mem_layout,
+        hotplug_memory: &[],
         cache_topology: None,
         pcie_host_bridges: &vec![],
         slit_info: None,
@@ -489,6 +490,7 @@ pub fn write_uefi_config(
         let acpi_builder = AcpiTablesBuilder {
             processor_topology,
             mem_layout,
+            hotplug_memory: &[],
             cache_topology: None,
             pcie_host_bridges: &vec![],
             slit_info: None,

@@ -692,7 +692,7 @@ impl ProtoPartition for EmuProtoPartition {
     }
 
     fn build(
-        self,
+        mut self,
         config: PartitionConfig<'_>,
     ) -> Result<(EmuPartition, Vec<EmuProcessorBinder>), Error> {
         if !config.cpuid.is_empty()
@@ -716,6 +716,10 @@ impl ProtoPartition for EmuProtoPartition {
         }
         if self.svm.rmp_base != 0 {
             let ram_end = ram_ranges.iter().map(|range| range.end()).max().unwrap();
+            let (base, end) = pci_resources::snp_bootstrap_rmp(ram_end)
+                .ok_or(Error::Profile("unsupported SNP bootstrap memory size"))?;
+            self.svm.rmp_base = base;
+            self.svm.rmp_end = end - 1;
             if x86_system::arch::snp::RmpLayout::new(self.svm.rmp_base, self.svm.rmp_end, ram_end)
                 .is_err()
                 || !ram_ranges.iter().any(|range| {

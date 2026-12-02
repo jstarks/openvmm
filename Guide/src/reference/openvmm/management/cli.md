@@ -96,6 +96,15 @@ describes the source definitions.
     --cmdline 'console=ttyS0 nokaslr rdinit=/init'
   ```
 
+  The separate experimental `snp-prototype` build accepts
+  `--strudel-snp-bootstrap` with one VP and either 512 MiB or 2 GiB RAM,
+  Linux direct or UEFI boot, `--nested-virt`, `--strudel-psp <port>` and
+  `--amd-iommu <root>`. CPU, firmware and IOMMU share the selected RMP layout.
+  Linux direct boot reserves it through the kernel command line; UEFI receives
+  a platform-reserved memory-map entry. The 2 GiB profile reserves 16 MiB at
+  the top of RAM for the RMP. These are functional software-emulation profiles,
+  not hardware confidentiality or a guarantee that every SNP host will boot.
+
   WHP accepts the following parameters (x86_64 guests only):
   * `user_mode_apic` — use the user-mode APIC emulator instead of WHP's
     in-hypervisor APIC

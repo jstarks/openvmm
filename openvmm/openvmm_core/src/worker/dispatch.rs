@@ -901,6 +901,7 @@ struct LoadedVmInner {
     _kernel_vmnics: Vec<vmswitch::kernel::KernelVmNic>,
     numa_cfg: NumaTopology,
     mem_layout: MemoryLayout,
+    firmware_reserved_memory: Option<MemoryRange>,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
     disable_guest_memory_locking: bool,
@@ -1748,6 +1749,20 @@ impl InitializedVm {
             .pcie_devices
             .iter()
             .any(|device| device.resource.id() == pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID);
+        let snp_rmp = if snp_bootstrap {
+            let ram_end = mem_layout
+                .ram()
+                .iter()
+                .map(|range| range.range.end())
+                .max()
+                .context("SNP bootstrap requires RAM")?;
+            Some(
+                pci_resources::snp_bootstrap_rmp(ram_end)
+                    .context("unsupported SNP bootstrap memory size")?,
+            )
+        } else {
+            None
+        };
         if snp_bootstrap
             || cfg
                 .pcie_devices
@@ -2642,7 +2657,7 @@ impl InitializedVm {
                         &chipset_builder,
                         partition.as_ref(),
                         &gm,
-                        snp_bootstrap,
+                        snp_rmp,
                     )?)
                 }
                 // Instantiate an Intel VT-d unit on each root complex listed in
@@ -3253,6 +3268,7 @@ impl InitializedVm {
                 firmware_event_send: cfg.firmware_event_send,
                 load_mode: cfg.load_mode,
                 virtio_mmio_devices,
+                firmware_reserved_memory: snp_rmp.map(|(base, end)| MemoryRange::new(base..end)),
                 chipset_mmio,
                 pci_legacy_interrupts,
                 igvm_file,
@@ -3603,6 +3619,7 @@ impl LoadedVmInner {
                         gm: &self.gm,
                         processor_topology: &self.processor_topology,
                         mem_layout: &self.mem_layout,
+                        reserved_memory: self.firmware_reserved_memory,
                         pcie_host_bridges: &self.pcie_host_bridges,
                         settings: load_settings,
                         chipset_mmio: &self.chipset_mmio,

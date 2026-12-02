@@ -7,6 +7,7 @@ use hvdef::HV_PAGE_SIZE;
 use loader::importer::Register;
 use loader::uefi::IMAGE_SIZE;
 use loader::uefi::config;
+use memory_range::MemoryRange;
 use openvmm_defs::config::UefiConsoleMode;
 use std::io::Read;
 use std::io::Seek;
@@ -207,6 +208,37 @@ fn check_firmware_version(image: &[u8], force: bool) -> Result<(), Error> {
     Ok(())
 }
 
+fn firmware_memory_map(
+    ranges: impl IntoIterator<Item = MemoryRange>,
+    reserved: Option<MemoryRange>,
+) -> Vec<config::MemoryRangeV5> {
+    let mut map = Vec::new();
+    let mut push = |start, end, flags| {
+        if start < end {
+            map.push(config::MemoryRangeV5 {
+                base_address: start,
+                length: end - start,
+                flags,
+                reserved: 0,
+            });
+        }
+    };
+    for range in ranges {
+        if let Some(reserved) = reserved {
+            let start = range.start().max(reserved.start());
+            let end = range.end().min(reserved.end());
+            if start < end {
+                push(range.start(), start, 0);
+                push(start, end, config::VM_MEMORY_RANGE_FLAG_PLATFORM_RESERVED);
+                push(end, range.end(), 0);
+                continue;
+            }
+        }
+        push(range.start(), range.end(), 0);
+    }
+    map
+}
+
 /// All inputs needed by [`load_uefi`].
 pub struct LoadUefiParams<'a> {
     pub firmware: &'a std::fs::File,
@@ -214,6 +246,7 @@ pub struct LoadUefiParams<'a> {
     pub gm: &'a GuestMemory,
     pub processor_topology: &'a ProcessorTopology,
     pub mem_layout: &'a MemoryLayout,
+    pub reserved_memory: Option<MemoryRange>,
     pub pcie_host_bridges: &'a [PcieHostBridge],
     pub settings: UefiLoadSettings,
     pub chipset_mmio: &'a ChipsetMmioRanges,
@@ -228,6 +261,7 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
         gm,
         processor_topology,
         mem_layout,
+        reserved_memory,
         pcie_host_bridges,
         ref settings,
         chipset_mmio,
@@ -262,16 +296,10 @@ pub fn load_uefi(params: &LoadUefiParams<'_>) -> Result<Vec<Register>, Error> {
     let mut entropy = [0; 64];
     getrandom::fill(&mut entropy).expect("rng failure");
 
-    let memory_map: Vec<_> = mem_layout
-        .ram()
-        .iter()
-        .map(|range| config::MemoryRangeV5 {
-            base_address: range.range.start(),
-            length: range.range.len(),
-            flags: 0,
-            reserved: 0,
-        })
-        .collect();
+    let memory_map = firmware_memory_map(
+        mem_layout.ram().iter().map(|range| range.range),
+        reserved_memory,
+    );
 
     let flags = config::Flags::new()
         .with_hibernate_enabled(settings.hibernation)
@@ -493,6 +521,45 @@ mod tests {
     use uefi_specs::hyperv::firmware_version;
     use uefi_specs::uefi::firmware_volume;
     use zerocopy::FromBytes;
+
+    #[test]
+    fn firmware_memory_map_reserves_backed_rmp_without_exposing_holes() {
+        let ranges = [
+            MemoryRange::new(0..0x4000),
+            MemoryRange::new(0x8000..0xc000),
+        ];
+        for (reservation, expected) in [
+            (None, vec![(0, 0x4000, 0), (0x8000, 0x4000, 0)]),
+            (
+                Some(MemoryRange::new(0x1000..0x3000)),
+                vec![
+                    (0, 0x1000, 0),
+                    (0x1000, 0x2000, 1),
+                    (0x3000, 0x1000, 0),
+                    (0x8000, 0x4000, 0),
+                ],
+            ),
+            (
+                Some(MemoryRange::new(0x3000..0x9000)),
+                vec![
+                    (0, 0x3000, 0),
+                    (0x3000, 0x1000, 1),
+                    (0x8000, 0x1000, 1),
+                    (0x9000, 0x3000, 0),
+                ],
+            ),
+            (
+                Some(MemoryRange::new(0x8000..0xc000)),
+                vec![(0, 0x4000, 0), (0x8000, 0x4000, 1)],
+            ),
+        ] {
+            let actual: Vec<_> = firmware_memory_map(ranges, reservation)
+                .into_iter()
+                .map(|range| (range.base_address, range.length, range.flags))
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn timer_information_uses_backend_clocks_only_for_unenlightened_x64() {

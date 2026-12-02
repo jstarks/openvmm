@@ -71,9 +71,12 @@ impl ::psp::CommandBackend for StrudelBackend {
 #[derive(MeshPayload)]
 pub struct PspHandle;
 
-/// Resource handle for the fixed 512 MiB SNP platform bootstrap.
+/// Resource handle for an experimental SNP platform bootstrap.
 #[derive(MeshPayload)]
-pub struct PspSnpBootstrapHandle;
+pub struct PspSnpBootstrapHandle {
+    /// Partition RAM size selecting the shared experimental RMP layout.
+    pub memory_size: u64,
+}
 
 impl ResourceId<PciDeviceHandleKind> for PspHandle {
     const ID: &'static str = pci_resources::STRUDEL_PSP_RESOURCE_ID;
@@ -83,7 +86,7 @@ impl ResourceId<PciDeviceHandleKind> for PspSnpBootstrapHandle {
     const ID: &'static str = pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID;
 }
 
-pub use pci_resources::{SNP_BOOTSTRAP_RMP_BASE, SNP_BOOTSTRAP_RMP_END};
+pub use pci_resources::{SNP_BOOTSTRAP_RMP_BASE, SNP_BOOTSTRAP_RMP_END, snp_bootstrap_rmp};
 
 /// Resolves the Strudel PSP endpoint.
 pub struct PspResolver;
@@ -133,21 +136,21 @@ impl AsyncResolveResource<PciDeviceHandleKind, PspHandle> for PspResolver {
 #[async_trait::async_trait]
 impl AsyncResolveResource<PciDeviceHandleKind, PspSnpBootstrapHandle> for PspResolver {
     type Output = ResolvedPciDevice;
-    type Error = ResolveError;
+    type Error = anyhow::Error;
 
     async fn resolve(
         &self,
         resolver: &ResourceResolver,
-        _resource: PspSnpBootstrapHandle,
+        resource: PspSnpBootstrapHandle,
         input: ResolvePciDeviceHandleParams<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        let rmp = RmpLayout::new(
-            SNP_BOOTSTRAP_RMP_BASE,
-            SNP_BOOTSTRAP_RMP_END - 1,
-            SNP_BOOTSTRAP_RMP_END,
-        )
-        .expect("fixed RMP profile covers bootstrap RAM");
-        self.resolve_psp(resolver, input, Some(rmp)).await
+        let (base, end) = snp_bootstrap_rmp(resource.memory_size)
+            .ok_or_else(|| anyhow::anyhow!("unsupported SNP bootstrap memory size"))?;
+        let rmp = RmpLayout::new(base, end - 1, resource.memory_size)
+            .map_err(|error| anyhow::anyhow!("invalid SNP bootstrap RMP: {error:?}"))?;
+        self.resolve_psp(resolver, input, Some(rmp))
+            .await
+            .map_err(Into::into)
     }
 }
 
@@ -179,6 +182,18 @@ mod tests {
     use super::*;
     use vm_resource::ResolveResource;
     use x86_system::memory::physical::PhysicalRam;
+
+    #[test]
+    fn bootstrap_profiles_cover_ram_without_overrunning_the_rmp() {
+        for memory_size in [512 << 20, 2 << 30] {
+            let (base, end) = snp_bootstrap_rmp(memory_size).unwrap();
+            let layout = RmpLayout::new(base, end - 1, memory_size).unwrap();
+            let last_entry = layout.entry_address(memory_size - 4096).unwrap();
+            assert!(last_entry >= base && last_entry + 16 <= end);
+            assert!(base < end && end <= memory_size);
+        }
+        assert!(snp_bootstrap_rmp(1 << 30).is_none());
+    }
 
     #[test]
     fn firmware_and_cpu_leases_share_the_resolved_domain() {

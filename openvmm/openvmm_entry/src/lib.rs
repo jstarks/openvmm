@@ -895,18 +895,21 @@ async fn vm_config_from_command_line(
         let bootstrap = false;
         if bootstrap {
             anyhow::ensure!(
-                opt.memory_size() == virt_emu::psp::SNP_BOOTSTRAP_RMP_END
+                virt_emu::psp::snp_bootstrap_rmp(opt.memory_size()).is_some()
                     && opt.processors == 1
-                    && opt.kernel.0.is_some()
+                    && (opt.kernel.0.is_some() || opt.uefi.is_some())
                     && opt.igvm.is_none()
                     && opt.restore_snapshot.is_none(),
-                "SNP bootstrap requires one VP, 512 MiB RAM and Linux direct boot",
+                "SNP bootstrap requires one VP, 512 MiB or 2 GiB RAM and Linux direct or UEFI boot",
             );
         }
         pcie_devices.push(PcieDeviceConfig {
             port_name: port.clone(),
             resource: if bootstrap {
-                virt_emu::psp::PspSnpBootstrapHandle.into_resource()
+                virt_emu::psp::PspSnpBootstrapHandle {
+                    memory_size: opt.memory_size(),
+                }
+                .into_resource()
             } else {
                 virt_emu::psp::PspHandle.into_resource()
             },
@@ -1602,9 +1605,13 @@ async fn vm_config_from_command_line(
         }
         #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
         if opt.strudel_snp_bootstrap {
-            let base = virt_emu::psp::SNP_BOOTSTRAP_RMP_BASE;
-            let size = virt_emu::psp::SNP_BOOTSTRAP_RMP_END - base;
-            let _ = write!(&mut cmdline, " memmap={size:#x}${base:#x} ccp.psp_init_on_probe=0");
+            let (base, end) = virt_emu::psp::snp_bootstrap_rmp(opt.memory_size())
+                .context("unsupported SNP bootstrap memory size")?;
+            let size = end - base;
+            let _ = write!(
+                &mut cmdline,
+                " memmap={size:#x}${base:#x} ccp.psp_init_on_probe=0"
+            );
         }
 
         let kernel = fs_err::File::open(

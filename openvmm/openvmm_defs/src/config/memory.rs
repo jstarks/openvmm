@@ -30,6 +30,16 @@ pub struct MemoryAllocationConfig {
 }
 
 impl MemoryAllocationConfig {
+    /// Dynamic blocks must contain whole backing pages.
+    pub fn dynamic_block_size(&self) -> u64 {
+        let minimum = super::VIRTIO_MEM_BLOCK_SIZE;
+        if self.memory.hugepages {
+            self.memory.hugepage_size.unwrap_or(minimum).max(minimum)
+        } else {
+            minimum
+        }
+    }
+
     /// Normalizes legacy shorthands and validates references without allocating
     /// backing or assigning GPAs. Explicit and inline boot definitions conflict.
     pub fn normalize(
@@ -135,6 +145,14 @@ impl MemoryAllocationConfig {
                 allocation.id
             );
             anyhow::ensure!(
+                allocation
+                    .memory
+                    .hugepage_size
+                    .is_none_or(|page| page.is_power_of_two() && page >= 4096),
+                "allocation {} has an invalid hugepage size",
+                allocation.id
+            );
+            anyhow::ensure!(
                 !(allocation.memory.private_memory
                     && (allocation.file.is_some() || allocation.memory.hugepages))
                     && !(allocation.file.is_some() && allocation.memory.hugepages),
@@ -165,6 +183,14 @@ impl MemoryAllocationConfig {
             anyhow::ensure!(
                 allocation.kind == MemoryAllocationKind::Dynamic,
                 "virtio-mem requires a dynamic allocation"
+            );
+            let block = allocation.dynamic_block_size();
+            anyhow::ensure!(
+                block.is_power_of_two()
+                    && device.capacity.is_multiple_of(block)
+                    && device.requested_size.is_multiple_of(block),
+                "virtio-mem allocation {} capacity and target must align to backing block size {block}",
+                allocation.id
             );
         }
         Ok(())
@@ -282,6 +308,36 @@ mod tests {
         assert!(
             MemoryAllocationConfig::normalize(&mut allocations, &mut numa, &mut duplicates)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn hugetlb_geometry_rejects_subpage_targets_before_backing_creation() {
+        let mut numa = topology();
+        let mut allocations = vec![
+            allocation("boot", MemoryAllocationKind::Boot),
+            allocation("huge", MemoryAllocationKind::Dynamic),
+        ];
+        allocations[1].memory.mem_size = 2 << 30;
+        allocations[1].memory.hugepages = true;
+        allocations[1].memory.hugepage_size = Some(1 << 30);
+        let mut devices = vec![VirtioMemConfig {
+            allocation: Some("huge".into()),
+            capacity: 0,
+            requested_size: 2 << 20,
+            bus: VirtioBus::Mmio,
+        }];
+        assert!(
+            MemoryAllocationConfig::normalize(&mut allocations, &mut numa, &mut devices).is_err()
+        );
+        devices[0].requested_size = 1 << 30;
+        MemoryAllocationConfig::normalize(&mut allocations, &mut numa, &mut devices).unwrap();
+        assert_eq!(allocations[1].dynamic_block_size(), 1 << 30);
+        allocations[1].memory.mem_size = 128 << 20;
+        devices[0].capacity = 0;
+        devices[0].requested_size = 0;
+        assert!(
+            MemoryAllocationConfig::normalize(&mut allocations, &mut numa, &mut devices).is_err()
         );
     }
 

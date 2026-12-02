@@ -85,6 +85,7 @@ struct RamBacking {
     /// Host NUMA node for this backing. `None` means OS default placement.
     host_numa_node: Option<u32>,
     dynamic_block_size: Option<u64>,
+    hugepage_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -487,20 +488,27 @@ impl GuestMemoryBuilder {
             if let Some(block_size) = req.dynamic_block_size {
                 if !cfg!(target_os = "linux")
                     || req.ranges.len() != 1
-                    || req.hugepages
                     || req.prefetch
                     || req.existing_mappable.is_some()
                     || self.vtl0_alias_map.is_some()
                     || self.pin_mappings
                 {
                     return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
-                        "dynamic RAM requires one Linux unprefetched range without hugepages, aliases, pins or existing backing"
+                        "dynamic RAM requires one Linux unprefetched range without aliases, pins or existing backing"
                     )));
                 }
                 dynamic_states.push(
                     dynamic_ram::RegionState::new(req.ranges[0], block_size)
                         .map_err(MemoryBuildError::DynamicRam)?,
                 );
+                if req.hugepages {
+                    let page = req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE);
+                    if block_size < page || !block_size.is_multiple_of(page) {
+                        return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                            "dynamic block size must be a multiple of the backing hugepage size"
+                        )));
+                    }
+                }
             }
             if req.private_memory && self.x86_legacy_support {
                 return Err(MemoryBuildError::PrivateMemoryWithLegacy);
@@ -579,6 +587,7 @@ impl GuestMemoryBuilder {
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
                     dynamic_block_size: req.dynamic_block_size,
+                    hugepage_size: None,
                 });
                 continue;
             }
@@ -606,19 +615,38 @@ impl GuestMemoryBuilder {
                     // support MEM_LARGE_PAGES together with the placeholder
                     // reservations that sparse_mmap relies on, so we leave it
                     // out for now.
-                    sparse_mmap::alloc_shared_memory_hugetlb(
-                        backing_size,
-                        &name,
-                        Some(hugepage_size),
-                        req.host_numa_node,
-                    )
-                    .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
-                        size: MemorySize(size),
-                        hugepage_size: MemorySize(hugepage_size as u64),
-                        page_count: backing_size / hugepage_size,
-                        error,
-                    })?
-                    .into()
+                    let allocated = if req.dynamic_block_size.is_some() {
+                        #[cfg(target_os = "linux")]
+                        {
+                            sparse_mmap::alloc_shared_memory_hugetlb_sparse(
+                                backing_size,
+                                &name,
+                                Some(hugepage_size),
+                            )
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "dynamic hugetlb backing requires Linux",
+                            ))
+                        }
+                    } else {
+                        sparse_mmap::alloc_shared_memory_hugetlb(
+                            backing_size,
+                            &name,
+                            Some(hugepage_size),
+                            req.host_numa_node,
+                        )
+                    };
+                    allocated
+                        .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
+                            size: MemorySize(size),
+                            hugepage_size: MemorySize(hugepage_size as u64),
+                            page_count: backing_size / hugepage_size,
+                            error,
+                        })?
+                        .into()
                 } else {
                     sparse_mmap::alloc_shared_memory(backing_size, &name)
                         .map_err(MemoryBuildError::AllocationFailed)?
@@ -643,6 +671,9 @@ impl GuestMemoryBuilder {
                 transparent_hugepages: req.transparent_hugepages && !req.hugepages,
                 host_numa_node: req.host_numa_node,
                 dynamic_block_size: req.dynamic_block_size,
+                hugepage_size: req
+                    .hugepages
+                    .then_some(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE)),
             });
         }
 
@@ -757,6 +788,15 @@ impl GuestMemoryBuilder {
                     // this, an assigned device DMAing to private RAM would take
                     // IOMMU faults (silent DMA failure).
                     let backing_kind = match (&backing.mappable, backing.file_mapping_mode) {
+                        (Some(mappable), FileMappingMode::Shared)
+                            if backing.dynamic_block_size.is_some()
+                                && backing.hugepage_size.is_some() =>
+                        {
+                            MappingBacking::FileNoReserve {
+                                mappable: mappable.clone(),
+                                file_offset,
+                            }
+                        }
                         (Some(mappable), FileMappingMode::Shared) => MappingBacking::File {
                             mappable: mappable.clone(),
                             file_offset,
@@ -816,12 +856,16 @@ impl GuestMemoryBuilder {
                     &spawner,
                     dynamic_states.clone(),
                     index,
-                    backing
-                        .mappable
-                        .as_ref()
-                        .map_or(dynamic_ram::DynamicBacking::Private, |mappable| {
-                            dynamic_ram::DynamicBacking::Shared(mappable.clone())
-                        }),
+                    match &backing.mappable {
+                        None => dynamic_ram::DynamicBacking::Private,
+                        Some(mappable) if backing.hugepage_size.is_some() => {
+                            dynamic_ram::DynamicBacking::Hugetlb {
+                                mappable: mappable.clone(),
+                                numa_node: backing.host_numa_node,
+                            }
+                        }
+                        Some(mappable) => dynamic_ram::DynamicBacking::Shared(mappable.clone()),
+                    },
                     mapping_manager.client().clone(),
                 )
             })

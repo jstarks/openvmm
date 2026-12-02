@@ -499,6 +499,11 @@ pub enum MappingBacking {
         /// The file offset into `mappable`.
         file_offset: u64,
     },
+    /// Shared file mapping that must not reserve unpopulated hugetlb pages.
+    FileNoReserve {
+        mappable: Mappable,
+        file_offset: u64,
+    },
     /// Backed by a file mapped privately copy-on-write. The mapping reads the
     /// file's contents, but writes go to pages private to the VA mapper's
     /// address space and never reach the file.
@@ -545,7 +550,8 @@ impl MappingBacking {
     /// whose written pages exist only in one mapper's address space.
     pub fn mappable(&self) -> Option<&Mappable> {
         match self {
-            MappingBacking::File { mappable, .. } => Some(mappable),
+            MappingBacking::File { mappable, .. }
+            | MappingBacking::FileNoReserve { mappable, .. } => Some(mappable),
             MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => None,
         }
     }
@@ -554,7 +560,8 @@ impl MappingBacking {
     /// object, or 0 if there is none.
     pub fn file_offset(&self) -> u64 {
         match self {
-            MappingBacking::File { file_offset, .. } => *file_offset,
+            MappingBacking::File { file_offset, .. }
+            | MappingBacking::FileNoReserve { file_offset, .. } => *file_offset,
             MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => 0,
         }
     }
@@ -1366,8 +1373,10 @@ mod tests {
     /// region, and it allows at most one mapper.
     #[pal_async::async_test]
     async fn test_copy_on_write_mapping_is_private(spawn: impl Spawn) {
+        use std::io::Read;
+
         const SIZE: u64 = 0x10000;
-        let file = tempfile::tempfile().unwrap();
+        let mut file = tempfile::tempfile().unwrap();
         file.set_len(SIZE).unwrap();
         let mappable: Mappable = sparse_mmap::new_mappable_from_file_copy_on_write(&file)
             .unwrap()
@@ -1393,7 +1402,7 @@ mod tests {
         assert!(provider.get_regions().await.unwrap().is_empty());
 
         // The first mapper registers, but a second one is refused.
-        let new_lazy_mapper = || {
+        let new_mapper = || {
             VaMapper::new(
                 req_send.clone(),
                 mm.client().fault_send.clone(),
@@ -1401,15 +1410,22 @@ mod tests {
                 None,
                 None,
                 VaMapperConfig {
-                    eager: false,
+                    eager: true,
                     role: MapperRole::Secondary,
                     supports_locking: true,
                 },
             )
         };
-        let _first = new_lazy_mapper().await.unwrap();
+        let first = Arc::new(new_mapper().await.unwrap());
+        let memory = guestmem::GuestMemory::new("copy-on-write", first.clone());
+        memory.write_plain(0, &42u64).unwrap();
+        assert_eq!(memory.read_plain::<u64>(0).unwrap(), 42);
+        let mut original = [0; 8];
+        file.read_exact(&mut original).unwrap();
+        assert_eq!(original, [0; 8], "private writes reached the backing file");
+        assert!(memory.sharing().is_none());
         assert!(matches!(
-            new_lazy_mapper().await,
+            new_mapper().await,
             Err(VaMapperError::Registration(_))
         ));
 
@@ -1421,6 +1437,54 @@ mod tests {
         task.add_mapper(send2, false).await.unwrap();
         assert!(task.add_mapping(params).await.is_err());
         assert!(task.mappings.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[pal_async::async_test]
+    async fn non_reserving_file_mapping_remains_shared(spawn: impl Spawn) {
+        use std::os::unix::fs::FileExt;
+
+        const SIZE: u64 = 4096;
+        let mappable: Mappable = sparse_mmap::alloc_shared_memory(2 * SIZE as usize, "no-reserve")
+            .unwrap()
+            .into();
+        let file = std::fs::File::from(std::os::fd::OwnedFd::from(mappable.clone()));
+        let manager = MappingManager::new_without_primary(&spawn, SIZE, None);
+        let client = manager.client();
+        client
+            .add_mapping(MappingParams {
+                range: MemoryRange::new(0..SIZE),
+                backing: MappingBacking::FileNoReserve {
+                    mappable,
+                    file_offset: SIZE,
+                },
+                writable: true,
+                mapping_type: MappingType::Ram,
+                policy: MemoryPolicy::none(),
+            })
+            .await
+            .unwrap();
+        let first = guestmem::GuestMemory::new(
+            "first-shared",
+            client.new_uncached_eager_mapper().await.unwrap(),
+        );
+        let second = guestmem::GuestMemory::new(
+            "second-shared",
+            client.new_uncached_eager_mapper().await.unwrap(),
+        );
+        first.write_plain(0, &42u64).unwrap();
+        assert_eq!(second.read_plain::<u64>(0).unwrap(), 42);
+        let mut bytes = [0; 8];
+        file.read_exact_at(&mut bytes, SIZE).unwrap();
+        assert_eq!(u64::from_ne_bytes(bytes), 42);
+        let regions = DmaRegionProvider {
+            req_send: client.req_send.clone(),
+        }
+        .get_regions()
+        .await
+        .unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].file_offset, SIZE);
     }
 
     /// Helper: create a MappingManagerTask and add a mapping.

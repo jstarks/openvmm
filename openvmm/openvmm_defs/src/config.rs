@@ -619,7 +619,7 @@ pub enum VirtioBus {
     Pci,
 }
 
-/// Device block size for the initial virtio-mem implementation.
+/// Minimum virtio-mem block size. Explicit hugepages may require larger blocks.
 pub const VIRTIO_MEM_BLOCK_SIZE: u64 = 2 * 1024 * 1024;
 /// Window alignment for Linux memory-hotplug units.
 pub const VIRTIO_MEM_ALIGNMENT: u64 = 128 * 1024 * 1024;

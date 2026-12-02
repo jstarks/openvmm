@@ -95,6 +95,15 @@ async fn virtio_mem_private(
     run_test(config, driver, AllocationMode::Private).await
 }
 
+#[vmm_test_with(openvmm, requires(virtio_mem_hugetlb), configs(linux_direct_x64))]
+async fn virtio_mem_hugetlb(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    _: (),
+    driver: DefaultDriver,
+) -> anyhow::Result<()> {
+    run_test(config, driver, AllocationMode::Hugetlb).await
+}
+
 async fn wait_for_node_memory(
     agent: &petri::pipette::PipetteClient,
     node: u32,
@@ -270,6 +279,7 @@ enum AllocationMode {
     Legacy,
     Independent,
     Private,
+    Hugetlb,
 }
 
 async fn run_test(
@@ -287,45 +297,55 @@ async fn run_test(
             backend
                 .without_save_restore()
                 .with_custom_config(move |config| {
-                    let allocation =
-                        if matches!(mode, AllocationMode::Independent | AllocationMode::Private) {
-                            let mut boot = config.numa.nodes[0].mem.take().unwrap();
-                            boot.mem_size /= 2;
-                            boot.private_memory = true;
-                            config.memory_allocations.push(MemoryAllocationConfig {
-                                id: "boot-private".into(),
-                                vnode: 0,
-                                kind: MemoryAllocationKind::Boot,
-                                memory: boot,
-                                file: None,
-                            });
-                            boot.private_memory = false;
-                            config.memory_allocations.push(MemoryAllocationConfig {
-                                id: "boot-shared".into(),
-                                vnode: 0,
-                                kind: MemoryAllocationKind::Boot,
-                                memory: boot,
-                                file: None,
-                            });
-                            config.memory_allocations.push(MemoryAllocationConfig {
-                                id: "hot".into(),
-                                vnode: 0,
-                                kind: MemoryAllocationKind::Dynamic,
-                                memory: openvmm_defs::config::MemoryConfig {
-                                    mem_size: 1024 * MB,
-                                    prefetch_memory: false,
-                                    private_memory: matches!(mode, AllocationMode::Private),
-                                    transparent_hugepages: false,
-                                    hugepages: false,
-                                    hugepage_size: None,
-                                    host_numa_node: None,
+                    let allocation = if matches!(
+                        mode,
+                        AllocationMode::Independent
+                            | AllocationMode::Private
+                            | AllocationMode::Hugetlb
+                    ) {
+                        let mut boot = config.numa.nodes[0].mem.take().unwrap();
+                        boot.mem_size /= 2;
+                        boot.private_memory = true;
+                        config.memory_allocations.push(MemoryAllocationConfig {
+                            id: "boot-private".into(),
+                            vnode: 0,
+                            kind: MemoryAllocationKind::Boot,
+                            memory: boot,
+                            file: None,
+                        });
+                        boot.private_memory = false;
+                        config.memory_allocations.push(MemoryAllocationConfig {
+                            id: "boot-shared".into(),
+                            vnode: 0,
+                            kind: MemoryAllocationKind::Boot,
+                            memory: boot,
+                            file: None,
+                        });
+                        config.memory_allocations.push(MemoryAllocationConfig {
+                            id: "hot".into(),
+                            vnode: 0,
+                            kind: MemoryAllocationKind::Dynamic,
+                            memory: openvmm_defs::config::MemoryConfig {
+                                mem_size: if matches!(mode, AllocationMode::Hugetlb) {
+                                    2 * 1024 * MB
+                                } else {
+                                    1024 * MB
                                 },
-                                file: None,
-                            });
-                            Some("hot".into())
-                        } else {
-                            None
-                        };
+                                prefetch_memory: false,
+                                private_memory: matches!(mode, AllocationMode::Private),
+                                transparent_hugepages: false,
+                                hugepages: matches!(mode, AllocationMode::Hugetlb),
+                                hugepage_size: matches!(mode, AllocationMode::Hugetlb)
+                                    .then_some(2 * MB),
+                                host_numa_node: matches!(mode, AllocationMode::Hugetlb)
+                                    .then_some(0),
+                            },
+                            file: None,
+                        });
+                        Some("hot".into())
+                    } else {
+                        None
+                    };
                     config.virtio_mem = vec![VirtioMemConfig {
                         capacity: if allocation.is_some() { 0 } else { 1024 * MB },
                         allocation,

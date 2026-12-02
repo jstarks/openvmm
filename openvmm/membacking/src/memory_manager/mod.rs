@@ -443,7 +443,7 @@ impl GuestMemoryBuilder {
         // Validate per-request constraints.
         for req in &backing_requests {
             if let Some(block_size) = req.dynamic_block_size {
-                if !cfg!(target_os = "linux")
+                if !(cfg!(target_os = "linux") || cfg!(windows) && req.private_memory)
                     || req.ranges.len() != 1
                     || req.prefetch
                     || req.existing_mappable.is_some()
@@ -451,7 +451,7 @@ impl GuestMemoryBuilder {
                     || self.pin_mappings
                 {
                     return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
-                        "dynamic RAM requires one Linux unprefetched range without aliases, pins or existing backing"
+                        "dynamic RAM requires Linux or Windows private memory, with one unprefetched range without aliases, pins or existing backing"
                     )));
                 }
                 dynamic_states.push(
@@ -744,6 +744,9 @@ impl GuestMemoryBuilder {
                             mappable: mappable.clone(),
                             file_offset,
                         },
+                        None if cfg!(windows) && backing.dynamic_block_size.is_some() => {
+                            MappingBacking::PrivateReserved
+                        }
                         None => MappingBacking::Private,
                     };
                     region
@@ -753,7 +756,13 @@ impl GuestMemoryBuilder {
                             true,
                             MemoryPolicy {
                                 numa_node: backing.host_numa_node,
-                                transparent_hugepages: backing.transparent_hugepages,
+                                // Soft promotion cannot span independently
+                                // unplugged sub-2 MiB Windows blocks.
+                                transparent_hugepages: backing.transparent_hugepages
+                                    && (!cfg!(windows)
+                                        || backing
+                                            .dynamic_block_size
+                                            .is_none_or(|block| block >= DEFAULT_HUGEPAGE_SIZE)),
                                 prefetch: backing.prefetch,
                             },
                         )
@@ -794,7 +803,9 @@ impl GuestMemoryBuilder {
                     dynamic_states.clone(),
                     index,
                     match &backing.mappable {
-                        None => dynamic_ram::DynamicBacking::Private,
+                        None => dynamic_ram::DynamicBacking::Private {
+                            numa_node: backing.host_numa_node,
+                        },
                         Some(mappable) if backing.hugepage_size.is_some() => {
                             dynamic_ram::DynamicBacking::Hugetlb {
                                 mappable: mappable.clone(),

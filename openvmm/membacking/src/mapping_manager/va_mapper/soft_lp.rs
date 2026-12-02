@@ -19,11 +19,14 @@
 //!   through the VA mapper's `page_fault`.
 //!
 //! Funneling through one routine means each window is protected and prefetched
-//! exactly once regardless of which side touches it first.
+//! once per commitment lifetime regardless of which side touches it first.
+//! Dynamic RAM is recommitted read-only and its raised bits are reset under the
+//! mapping-index write lock. Fault handlers hold the read lock through promotion
+//! and check eligibility before touching a window, excluding unplugged memory.
 //!
 //! `protect` invalidates the partition's SLAT mapping of the affected range
 //! (splitting any large page and forcing every page in it to re-fault), so it
-//! must run exactly once per window: re-protecting an already-raised window
+//! must run exactly once per window per commitment: re-protecting an already-raised window
 //! would invalidate all ~512 of its pages, each re-faulting and re-protecting —
 //! a self-sustaining fault storm. A lock-free "raised" bitmap ([`FirstFault`])
 //! is the fast path, and a per-mapping [`raise_lock`](SoftLp::raise_lock) elects
@@ -35,6 +38,7 @@
 //! per-item `cfg`s. Even on Windows, [`SoftLp::new`] returns `None` for
 //! non-THP, read-only, or non-primary mappings, so those pay nothing.
 
+use super::super::manager::CacheEligibility;
 use super::super::manager::MemoryPolicy;
 use inspect::Inspect;
 use inspect_counters::SharedCounter;
@@ -129,6 +133,16 @@ impl SoftLp {
         self.deferred_protect
     }
 
+    /// Recommitted dynamic pages start a fresh first-write promotion lifetime.
+    /// The caller holds the mapping-index write lock, excluding all raises.
+    pub(super) fn reset(&self, range: MemoryRange, mapping_start: u64) {
+        let first = range.start() / LARGE_PAGE_SIZE - mapping_start / LARGE_PAGE_SIZE;
+        let last = (range.end() - 1) / LARGE_PAGE_SIZE - mapping_start / LARGE_PAGE_SIZE;
+        for region in first..=last {
+            self.raised.clear_raised(region);
+        }
+    }
+
     /// Resolves a guest fault against this mapping.
     ///
     /// The first *write* to a window raises it to read-write (a read is served
@@ -145,6 +159,7 @@ impl SoftLp {
         write: bool,
         start: u64,
         end: u64,
+        eligibility: &CacheEligibility,
     ) -> Result<MemoryRange, RaiseError> {
         let base = fault.start() & !(LARGE_PAGE_SIZE - 1);
         let window_end = base + LARGE_PAGE_SIZE;
@@ -154,6 +169,7 @@ impl SoftLp {
             // Whole 2 MB window clamped to the mapping; for a full window this is
             // exactly `base..window_end`.
             let prot = MemoryRange::new(base.max(start)..window_end.min(end + 1));
+            Self::require_eligible(prot, eligibility)?;
             if self.raise_window(mapping, region, prot, full_window)? && full_window {
                 self.stats.guest_promotions.increment();
             }
@@ -163,6 +179,7 @@ impl SoftLp {
                 return Ok(MemoryRange::new(base..window_end));
             }
         }
+        Self::require_eligible(fault, eligibility)?;
         Ok(fault)
     }
 
@@ -175,6 +192,7 @@ impl SoftLp {
         address: u64,
         start: u64,
         end: u64,
+        eligibility: &CacheEligibility,
     ) -> Result<(), RaiseError> {
         self.stats.deferred_protect_faults.increment();
         let win_base = address & !(LARGE_PAGE_SIZE - 1);
@@ -182,8 +200,25 @@ impl SoftLp {
         let region = win_base / LARGE_PAGE_SIZE - start / LARGE_PAGE_SIZE;
         // Whole 2 MB window clamped to the mapping.
         let prot = MemoryRange::new(win_base.max(start)..(win_base + LARGE_PAGE_SIZE).min(end + 1));
+        Self::require_eligible(prot, eligibility)?;
         if self.raise_window(mapping, region, prot, full_window)? && full_window {
             self.stats.host_promotions.increment();
+        }
+        Ok(())
+    }
+
+    fn require_eligible(
+        range: MemoryRange,
+        eligibility: &CacheEligibility,
+    ) -> Result<(), RaiseError> {
+        if !eligibility.permits(range.start(), range.end()) {
+            return Err(RaiseError(
+                range,
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "dynamic RAM is unplugged",
+                ),
+            ));
         }
         Ok(())
     }
@@ -332,6 +367,14 @@ impl FirstFault {
         let bit = 1u64 << (region % 64);
         if let Some(slot) = self.0.get(word) {
             slot.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    fn clear_raised(&self, region: u64) {
+        let word = (region / 64) as usize;
+        let bit = 1u64 << (region % 64);
+        if let Some(slot) = self.0.get(word) {
+            slot.fetch_and(!bit, Ordering::Release);
         }
     }
 }

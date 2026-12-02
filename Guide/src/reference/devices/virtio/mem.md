@@ -48,7 +48,37 @@ Use `shared=off` on an explicit dynamic allocation for private anonymous backing
 Private backing uses the existing single-VA-mapper restriction: it cannot be
 copied into secondary or remote guest-memory mappers. Host NUMA placement and
 optional THP remain allocation-local. Shared and private dynamic allocations
-may coexist in the same VM.
+may coexist in the same VM on Linux.
+
+The transport defaults to `bus=mmio`; `bus=pci` selects the existing conventional
+PCI transport and requires a platform configured with that bus. PCIe port and
+VPCI selection are not supported for this device.
+
+The window is separate from firmware-enumerated boot RAM and is not a PCI BAR.
+The full window remains available for the guest to select blocks from; lowering
+the target does not shrink the usable address extent.
+
+### Windows hosts
+
+Windows supports private anonymous dynamic backing only. Use the explicit
+`shared=off` allocation above; the `capacity=...` shorthand creates shared
+backing and is not supported on Windows.
+
+Each window uses one private VA reservation. PLUG commits only the requested
+range before granting access; UNPLUG drains host accesses and decommits that
+range without unmapping or splitting the reservation. Host NUMA preference
+is applied at commitment. Replugged memory is zero-filled. Commit pressure
+returns BUSY after cleanup, leaving the range unplugged.
+
+Shared sections and explicit large-page dynamic backing are unsupported.
+Windows dynamic windows use ordinary pageable anonymous memory. With `thp=on`
+(the default), supported Windows hypervisor backends promote plugged 2 MiB
+windows on first write using the soft-large-page path. Replug rearms promotion
+for fresh commitment; unplugged ranges cannot trigger promotion. This is
+best-effort and does not reserve explicit large pages. Boot RAM policies remain independent.
+The single-mapper, isolation/VTL2 and external-sharing restrictions still apply.
+
+### Linux hugetlb backing
 
 For explicit hugetlb backing on Linux, use a shared dynamic allocation:
 
@@ -69,14 +99,6 @@ Capacity must align to both 128 MiB and the device block size; initial and runti
 targets must align to the block size. For example, 1 GiB hugepages require 1 GiB
 blocks, capacity alignment and target increments. The 128 MiB minimum window
 alignment is not a host allocation batch. Hugetlb cannot use `shared=off`.
-
-The transport defaults to `bus=mmio`; `bus=pci` selects the existing conventional
-PCI transport and requires a platform configured with that bus. PCIe port and
-VPCI selection are not supported for this device.
-
-The window is separate from firmware-enumerated boot RAM and is not a PCI BAR.
-The full window remains available for the guest to select blocks from; lowering
-the target does not shrink the usable address extent.
 
 ### Multiple windows and guest NUMA nodes
 
@@ -151,11 +173,12 @@ Resetting or rebinding the virtio device preserves plugged memory and contents.
 A full VM reset clears dynamic RAM after devices stop; ordinary boot RAM is
 unaffected.
 
-The prototype supports multiple independently controlled windows on Linux. Each dynamic
+The prototype supports multiple independently controlled windows. On Linux, each dynamic
 allocation supports ordinary shared or private anonymous RAM with optional THP,
 or shared hugetlb backing, with independent host NUMA binding. Dynamic files and
 prefetch remain unsupported. Boot allocations
-have independent backing policies. Windows hosts, isolation/VTL2, assigned
+have independent backing policies. Windows supports only private anonymous
+dynamic allocations as described above. Isolation/VTL2, assigned
 devices, external vhost-user memory sharing, save/restore, and servicing are not
 supported. Persistent suspend is not advertised.
 RPC clients use `VMConfig.memory_allocations` and repeated

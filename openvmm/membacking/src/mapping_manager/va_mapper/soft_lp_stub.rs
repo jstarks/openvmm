@@ -10,6 +10,7 @@
 //! every method is statically unreachable. Providing this stub — rather than
 //! `cfg`-ing each use site — keeps the parent module free of platform gates.
 
+use super::super::manager::CacheEligibility;
 use super::super::manager::MemoryPolicy;
 use inspect::Inspect;
 use memory_range::MemoryRange;
@@ -43,6 +44,7 @@ impl SoftLp {
         _write: bool,
         _start: u64,
         _end: u64,
+        _eligibility: &CacheEligibility,
     ) -> Result<MemoryRange, RaiseError> {
         match *self {}
     }

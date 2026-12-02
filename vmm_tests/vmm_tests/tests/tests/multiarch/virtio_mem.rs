@@ -19,6 +19,22 @@ async fn plugged(vm: &PetriVm<OpenVmmPetriBackend>, transport: &str) -> anyhow::
     inspect_unsigned(vm, &format!("{transport}/device/memory/plugged_size")).await
 }
 
+// xtask-fmt allow-target-arch oneoff-petri-host-arch WHP ARM64 cannot resolve deferred memory faults.
+#[cfg(all(windows, target_arch = "x86_64"))]
+async fn dynamic_promotions(
+    vm: &PetriVm<OpenVmmPetriBackend>,
+    transport: &str,
+) -> anyhow::Result<u64> {
+    let base = inspect_unsigned(vm, &format!("{transport}/device/memory/base")).await?;
+    let capacity = inspect_unsigned(vm, &format!("{transport}/device/memory/capacity")).await?;
+    let range = memory_range::MemoryRange::new(base..base + capacity);
+    let path = format!("memory/mappings/{range}/soft_large_pages");
+    Ok(
+        inspect_unsigned(vm, &format!("{path}/host_promotions")).await?
+            + inspect_unsigned(vm, &format!("{path}/guest_promotions")).await?,
+    )
+}
+
 async fn inspect_unsigned(vm: &PetriVm<OpenVmmPetriBackend>, path: &str) -> anyhow::Result<u64> {
     match vm.inspect_vmm(path).await? {
         inspect::Node::Value(inspect::Value {
@@ -68,6 +84,7 @@ fn total_memory(meminfo: &str) -> anyhow::Result<u64> {
         * 1024)
 }
 
+#[cfg(target_os = "linux")]
 #[vmm_test_with(openvmm, configs(linux_direct_x64))]
 async fn virtio_mem_grow_shrink_reset(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
@@ -77,6 +94,7 @@ async fn virtio_mem_grow_shrink_reset(
     run_test(config, driver, AllocationMode::Legacy).await
 }
 
+#[cfg(target_os = "linux")]
 #[vmm_test_with(openvmm, configs(linux_direct_x64))]
 async fn virtio_mem_independent_allocations(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
@@ -86,7 +104,7 @@ async fn virtio_mem_independent_allocations(
     run_test(config, driver, AllocationMode::Independent).await
 }
 
-#[vmm_test_with(openvmm, configs(linux_direct_x64))]
+#[vmm_test_with(openvmm, configs(linux_direct_x64, linux_direct_aarch64))]
 async fn virtio_mem_private(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
     _: (),
@@ -95,11 +113,8 @@ async fn virtio_mem_private(
     run_test(config, driver, AllocationMode::Private).await
 }
 
-#[vmm_test_with(
-    openvmm,
-    requires(virtio_mem_hugetlb),
-    configs(linux_direct_x64)
-)]
+#[cfg(target_os = "linux")]
+#[vmm_test_with(openvmm, requires(virtio_mem_hugetlb), configs(linux_direct_x64))]
 async fn virtio_mem_hugetlb(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
     _: (),
@@ -108,6 +123,7 @@ async fn virtio_mem_hugetlb(
     run_test(config, driver, AllocationMode::Hugetlb).await
 }
 
+#[cfg(target_os = "linux")]
 async fn wait_for_node_memory(
     agent: &petri::pipette::PipetteClient,
     node: u32,
@@ -134,6 +150,7 @@ async fn wait_for_node_memory(
     }
 }
 
+#[cfg(target_os = "linux")]
 #[vmm_test_with(openvmm, configs(linux_direct_x64))]
 async fn virtio_mem_multinode(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
@@ -279,6 +296,10 @@ async fn virtio_mem_multinode(
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    windows,
+    expect(dead_code, reason = "only private backing is supported on Windows")
+)]
 enum AllocationMode {
     Legacy,
     Independent,
@@ -337,7 +358,7 @@ async fn run_test(
                                 },
                                 prefetch_memory: false,
                                 private_memory: matches!(mode, AllocationMode::Private),
-                                transparent_hugepages: false,
+                                transparent_hugepages: matches!(mode, AllocationMode::Private),
                                 hugepages: matches!(mode, AllocationMode::Hugetlb),
                                 hugepage_size: matches!(mode, AllocationMode::Hugetlb)
                                     .then_some(2 * MB),
@@ -409,6 +430,12 @@ async fn run_test(
     let expected = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")
         .read()
         .await?;
+    // xtask-fmt allow-target-arch oneoff-petri-host-arch WHP ARM64 cannot resolve deferred memory faults.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    anyhow::ensure!(
+        dynamic_promotions(&vm, &transport).await? > 0,
+        "plugged RAM did not enter the soft-large-page path"
+    );
     for size in [2 * TARGET, TARGET, 0, TARGET, 0] {
         resize(&vm, &transport, size, &driver).await?;
         let actual = cmd!(shell, "sha256sum /mnt/virtio-mem/sentinel")

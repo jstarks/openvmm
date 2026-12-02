@@ -75,6 +75,10 @@ describes the source definitions.
   must be referenced by a virtio-mem device. Their supported backing modes are
   narrower than boot RAM: currently Linux ordinary shared or private anonymous
   memory with optional THP, or shared hugetlb backing, with host NUMA binding.
+  Windows supports explicit `shared=off` anonymous dynamic allocations only,
+  committing on PLUG and decommitting on UNPLUG without splitting the window's
+  private VA reservation. Shared sections and explicit large pages are not
+  supported for Windows dynamic allocations.
   Dynamic file backing and prefetch are unsupported. Private RAM retains the
   single-mapper restriction. Dynamic hugetlb allocates on PLUG, not for the
   whole capacity; allocation pressure returns BUSY after partial-allocation

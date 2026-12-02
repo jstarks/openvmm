@@ -187,6 +187,18 @@ impl MappingManagerClient {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn commit_private_ram(
+        &self,
+        range: MemoryRange,
+        numa_node: Option<u32>,
+    ) -> Result<(), RamError> {
+        self.req_send
+            .call(MappingRequest::CommitPrivateRam, (range, numa_node))
+            .await
+            .map_err(|error| RamError::Failed(error.to_string()))?
+    }
+
     /// Changes direct-cache eligibility without changing VA mappings.
     ///
     /// Revocation completes only after previously admitted readers drain.
@@ -356,6 +368,8 @@ pub enum MappingRequest {
     RevokeDynamicRam(Rpc<MemoryRange, Result<(), RamError>>),
     RamLockCount(FailableRpc<MemoryRange, u64>),
     DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    #[cfg(windows)]
+    CommitPrivateRam(Rpc<(MemoryRange, Option<u32>), Result<(), RamError>>),
     /// Returns all mappings that have [`MappingType::Ram`] type.
     GetDmaTargetMappings(Rpc<(), Vec<MappingParams>>),
     Inspect(inspect::Deferred),
@@ -482,6 +496,8 @@ pub enum MappingBacking {
     /// must not be transiently disabled and re-enabled — doing so would lose
     /// guest memory. The region manager asserts against this.
     Private,
+    /// Windows private anonymous capacity, reserved but initially uncommitted.
+    PrivateReserved,
 }
 
 impl MappingBacking {
@@ -490,7 +506,7 @@ impl MappingBacking {
         match self {
             MappingBacking::File { mappable, .. }
             | MappingBacking::FileNoReserve { mappable, .. } => Some(mappable),
-            MappingBacking::Private => None,
+            MappingBacking::Private | MappingBacking::PrivateReserved => None,
         }
     }
 
@@ -499,7 +515,7 @@ impl MappingBacking {
         match self {
             MappingBacking::File { file_offset, .. }
             | MappingBacking::FileNoReserve { file_offset, .. } => *file_offset,
-            MappingBacking::Private => 0,
+            MappingBacking::Private | MappingBacking::PrivateReserved => 0,
         }
     }
 }
@@ -614,6 +630,8 @@ pub enum MapperRequest {
     AbortUnplug(Rpc<MemoryRange, ()>),
     RamLockCount(Rpc<MemoryRange, u64>),
     DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    #[cfg(windows)]
+    CommitPrivateRam(Rpc<(MemoryRange, Option<u32>), Result<(), RamError>>),
     /// Mark this mapper as eager and respond when done. Sent after all
     /// replay `MapEager` Rpcs have completed, so the mapper task
     /// processes it after all replays.
@@ -733,6 +751,27 @@ impl MappingManagerTask {
                             Ok::<_, anyhow::Error>(())
                         })
                         .await
+                    })
+                    .await
+                }
+                #[cfg(windows)]
+                MappingRequest::CommitPrivateRam(rpc) => {
+                    rpc.handle(async |params| {
+                        if self.mappers.mappers.len() != 1 {
+                            return Err(RamError::Failed(
+                                "private RAM commit requires exactly one mapper".into(),
+                            ));
+                        }
+                        self.mappers
+                            .mappers
+                            .iter()
+                            .next()
+                            .unwrap()
+                            .1
+                            .req_send
+                            .call(MapperRequest::CommitPrivateRam, params)
+                            .await
+                            .map_err(|error| RamError::Failed(error.to_string()))?
                     })
                     .await
                 }
@@ -1047,7 +1086,7 @@ impl MappingManagerTask {
         // Private memory is anonymous and lives in a single mapper's address
         // space, so it requires at most one mapper. Reject adding private RAM
         // (e.g. via hotplug) while more than one mapper is present.
-        if matches!(params.backing, MappingBacking::Private) && self.mappers.mappers.len() > 1 {
+        if params.backing.mappable().is_none() && self.mappers.mappers.len() > 1 {
             anyhow::bail!("cannot add private memory while multiple mappers are present");
         }
 
@@ -1113,7 +1152,7 @@ impl MappingManagerTask {
     fn has_private_mapping(&self) -> bool {
         self.mappings
             .iter()
-            .any(|m| matches!(m.params.backing, MappingBacking::Private))
+            .any(|m| m.params.backing.mappable().is_none())
     }
 
     fn get_dma_target_mappings(&self) -> Vec<MappingParams> {

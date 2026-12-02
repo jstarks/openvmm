@@ -139,7 +139,7 @@ pub(crate) enum MapperRole {
 /// static snapshot of the RAM layout.
 #[derive(Debug)]
 struct MappingProps {
-    /// Backed by private anonymous memory (committed up front) rather than a
+    /// Backed by private anonymous memory rather than a
     /// shared file/section mapping.
     private: bool,
     writable: bool,
@@ -393,28 +393,69 @@ impl MapperTask {
                         .map_or(0, |locks| locks.count(range))
                 }),
                 MapperRequest::DiscardPrivateRam(rpc) => rpc.handle_failable_sync(|range| {
-                    anyhow::ensure!(!range.is_empty(), "empty private discard range");
                     anyhow::ensure!(pending.is_none(), "private RAM readers have not drained");
-                    anyhow::ensure!(
-                        self.inner
-                            .ram_locks
-                            .get()
-                            .is_some_and(|locks| locks.can_discard(range)),
-                        "private RAM lock admission is not closed"
-                    );
-                    let mappings = self.inner.mappings.read();
-                    let mut cursor = range.start();
-                    while cursor < range.end() {
-                        let Some((_, end, props)) = mappings.get_entry(&cursor) else {
-                            anyhow::bail!("private discard range is not mapped");
-                        };
-                        anyhow::ensure!(props.private, "discard range is not private RAM");
-                        cursor = range.end().min(*end + 1);
-                    }
+                    self.inner.validate_private_ram_transition(range)?;
                     self.inner
                         .mapping
                         .decommit(range.start() as usize, range.len() as usize)?;
                     Ok::<_, anyhow::Error>(())
+                }),
+                #[cfg(windows)]
+                MapperRequest::CommitPrivateRam(rpc) => rpc.handle_sync(|(range, node)| {
+                    use vmcore::ram_control::RamError;
+                    use windows_sys::Win32::Foundation::{
+                        ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY,
+                    };
+                    let validate = || -> anyhow::Result<()> {
+                        anyhow::ensure!(pending.is_none(), "private RAM readers have not drained");
+                        self.inner.validate_private_ram_transition(range)
+                    };
+                    validate().map_err(|error| RamError::Failed(error.to_string()))?;
+                    // Fault handlers hold the read side through protection and
+                    // prefetch, so no old raise can race recommit or bitmap reset.
+                    let mappings = self.inner.mappings.write();
+                    let (start, _, props) = mappings.get_entry(&range.start()).unwrap();
+                    let commit = if props.soft_lp.is_some() {
+                        self.inner.mapping.commit_read_only_numa(
+                            range.start() as usize,
+                            range.len() as usize,
+                            node,
+                        )
+                    } else {
+                        self.inner.mapping.commit_numa(
+                            range.start() as usize,
+                            range.len() as usize,
+                            node,
+                        )
+                    };
+                    if let Err(error) = commit {
+                        self.inner
+                            .mapping
+                            .decommit(range.start() as usize, range.len() as usize)
+                            .map_err(|cleanup| {
+                                RamError::Failed(format!(
+                                    "private RAM commit failed: {error}; rollback failed: {cleanup}"
+                                ))
+                            })?;
+                        return Err(
+                            if matches!(
+                                error.raw_os_error().map(|code| code as u32),
+                                Some(
+                                    ERROR_COMMITMENT_LIMIT
+                                        | ERROR_NOT_ENOUGH_MEMORY
+                                        | ERROR_OUTOFMEMORY
+                                )
+                            ) {
+                                RamError::Busy
+                            } else {
+                                RamError::Failed(format!("private RAM commit failed: {error}"))
+                            },
+                        );
+                    }
+                    if let Some(sl) = &props.soft_lp {
+                        sl.reset(range, *start);
+                    }
+                    Ok(())
                 }),
                 MapperRequest::Unmap(rpc) => {
                     assert!(
@@ -604,6 +645,25 @@ impl MapperTask {
             MappingBacking::Private => {
                 self.map_private(&params, deferred_protect)?;
                 true
+            }
+            MappingBacking::PrivateReserved => {
+                #[cfg(windows)]
+                self.inner
+                    .mapping
+                    .reserve_private(params.range.start() as usize, params.range.len() as usize)
+                    .map_err(|error| MappingError::new(params.range, error))?;
+                #[cfg(not(windows))]
+                return Err(MappingError::new(
+                    params.range,
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "uncommitted private mappings require Windows",
+                    ),
+                ));
+                #[cfg(windows)]
+                {
+                    true
+                }
             }
         };
         self.inner.record_mapping(
@@ -927,6 +987,26 @@ impl MapperInner {
         }
     }
 
+    fn validate_private_ram_transition(&self, range: MemoryRange) -> anyhow::Result<()> {
+        anyhow::ensure!(!range.is_empty(), "empty private RAM transition");
+        anyhow::ensure!(
+            self.ram_locks
+                .get()
+                .is_some_and(|locks| locks.can_discard(range)),
+            "private RAM lock admission is not closed"
+        );
+        let mappings = self.mappings.read();
+        let mut cursor = range.start();
+        while cursor < range.end() {
+            let (_, end, props) = mappings
+                .get_entry(&cursor)
+                .ok_or_else(|| anyhow::anyhow!("private RAM transition range is not mapped"))?;
+            anyhow::ensure!(props.private, "transition range is not private RAM");
+            cursor = range.end().min(*end + 1);
+        }
+        Ok(())
+    }
+
     /// Commits private anonymous memory for a range, optionally bound to a
     /// specific host NUMA node.
     ///
@@ -1233,7 +1313,13 @@ unsafe impl GuestMemoryAccess for VaMapper {
             let mappings = self.inner.mappings.read();
             if let Some(&(start, end, ref props)) = mappings.get_entry(&address) {
                 if let Some(sl) = &props.soft_lp {
-                    return match sl.on_host_write(&self.inner.mapping, address, start, end) {
+                    return match sl.on_host_write(
+                        &self.inner.mapping,
+                        address,
+                        start,
+                        end,
+                        &self.inner.cache_eligibility.read(),
+                    ) {
                         Ok(()) => PageFaultAction::Retry,
                         Err(err) => PageFaultAction::Fail(PageFaultError::new(
                             GuestMemoryErrorKind::Other,
@@ -1359,7 +1445,14 @@ impl ResolveMemoryFault for VaMapper {
         // every non-Windows host) resolves to the single faulting page.
         match &props.soft_lp {
             Some(sl) => sl
-                .resolve(&self.inner.mapping, fault, write, start, end)
+                .resolve(
+                    &self.inner.mapping,
+                    fault,
+                    write,
+                    start,
+                    end,
+                    &self.inner.cache_eligibility.read(),
+                )
                 .map_err(|err| {
                     GuestMemoryBackingError::new(GuestMemoryErrorKind::Other, fault.start(), err)
                 }),

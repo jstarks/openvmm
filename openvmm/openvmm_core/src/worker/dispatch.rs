@@ -897,6 +897,7 @@ struct LoadedVmInner {
     _kernel_vmnics: Vec<vmswitch::kernel::KernelVmNic>,
     numa_cfg: NumaTopology,
     mem_layout: MemoryLayout,
+    firmware_reserved_memory: Option<MemoryRange>,
     processor_topology: ProcessorTopology,
     hypervisor_cfg: HypervisorConfig,
     vmbus_redirect: bool,
@@ -1699,6 +1700,20 @@ impl InitializedVm {
             .pcie_devices
             .iter()
             .any(|device| device.resource.id() == pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID);
+        let snp_rmp = if snp_bootstrap {
+            let ram_end = mem_layout
+                .ram()
+                .iter()
+                .map(|range| range.range.end())
+                .max()
+                .context("SNP bootstrap requires RAM")?;
+            Some(
+                pci_resources::snp_bootstrap_rmp(ram_end)
+                    .context("unsupported SNP bootstrap memory size")?,
+            )
+        } else {
+            None
+        };
         if snp_bootstrap
             || cfg
                 .pcie_devices
@@ -2621,7 +2636,7 @@ impl InitializedVm {
                 &chipset_builder,
                 partition.as_ref(),
                 &gm,
-                snp_bootstrap,
+                snp_rmp,
             )?
         };
 
@@ -3228,6 +3243,7 @@ impl InitializedVm {
                 dt_uarts,
                 firmware_event_send: cfg.firmware_event_send,
                 load_mode: cfg.load_mode,
+                firmware_reserved_memory: snp_rmp.map(|(base, end)| MemoryRange::new(base..end)),
                 virtio_mmio_region,
                 virtio_mmio_irq,
                 chipset_mmio,
@@ -3580,6 +3596,7 @@ impl LoadedVmInner {
                         gm: &self.gm,
                         processor_topology: &self.processor_topology,
                         mem_layout: &self.mem_layout,
+                        reserved_memory: self.firmware_reserved_memory,
                         pcie_host_bridges: &self.pcie_host_bridges,
                         settings: load_settings,
                         chipset_mmio: &self.chipset_mmio,

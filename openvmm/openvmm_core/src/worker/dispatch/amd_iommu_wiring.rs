@@ -72,7 +72,7 @@ pub(super) fn setup_amd_iommu(
     chipset_builder: &ChipsetBuilder<'_>,
     partition: &dyn HvlitePartition,
     gm: &GuestMemory,
-    snp_bootstrap: bool,
+    snp_rmp: Option<(u64, u64)>,
 ) -> anyhow::Result<IommuDevicesResult> {
     let mut shared_states: Vec<Option<Arc<amd_iommu::IommuSharedState>>> =
         vec![None; pcie_host_bridges.len()];
@@ -93,10 +93,7 @@ pub(super) fn setup_amd_iommu(
         let iommu_config = amd_iommu::AmdIommuConfig {
             mmio_base,
             pci_bdf: (0, 0, 0),
-            snp_rmp: snp_bootstrap.then_some((
-                pci_resources::SNP_BOOTSTRAP_RMP_BASE,
-                pci_resources::SNP_BOOTSTRAP_RMP_END,
-            )),
+            snp_rmp,
         };
 
         let device_name = format!("amd-iommu-{}", rc_name);
@@ -128,7 +125,8 @@ pub(super) fn setup_amd_iommu(
             capability_offset: amd_iommu::PCI_CAP_OFFSET,
             mmio_base,
             pci_segment: hb.segment,
-            ivhd_features: amd_iommu::ADVERTISED_EXT_FEAT | if snp_bootstrap { 1 << 63 } else { 0 },
+            ivhd_features: amd_iommu::ADVERTISED_EXT_FEAT
+                | if snp_rmp.is_some() { 1 << 63 } else { 0 },
             start_bus: hb.start_bus,
             end_bus: hb.end_bus,
         });

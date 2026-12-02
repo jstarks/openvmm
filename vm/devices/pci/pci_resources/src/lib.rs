@@ -39,6 +39,15 @@ pub const SNP_BOOTSTRAP_RMP_BASE: u64 = 508 << 20;
 /// Exclusive end of the reserved RMP.
 pub const SNP_BOOTSTRAP_RMP_END: u64 = 512 << 20;
 
+/// Fixed experimental RAM/RMP layouts for Linux-direct and UEFI SNP hosts.
+pub fn snp_bootstrap_rmp(memory_size: u64) -> Option<(u64, u64)> {
+    match memory_size {
+        SNP_BOOTSTRAP_RMP_END => Some((SNP_BOOTSTRAP_RMP_BASE, SNP_BOOTSTRAP_RMP_END)),
+        size if size == 2 << 30 => Some((size - (16 << 20), size)),
+        _ => None,
+    }
+}
+
 impl CanResolveTo<ResolvedPciDevice> for PciDeviceHandleKind {
     type Input<'a> = ResolvePciDeviceHandleParams<'a>;
 }

@@ -1296,6 +1296,7 @@ impl AsyncRun<TestQueueState> for TestQueueWorker {
 struct VirtioPciTestDevice {
     pci_device: VirtioPciDevice,
     test_intc: Arc<TestPciInterruptController>,
+    config_notifier: Arc<Mutex<Option<crate::ConfigChangeNotifier>>>,
 }
 
 type TestDeviceQueueWorkFn =
@@ -1342,6 +1343,7 @@ struct TestDevice {
     queue_work: Option<TestDeviceQueueWorkFn>,
     driver: vmcore::vm_task::VmTaskDriver,
     workers: Vec<TaskControl<TestDeviceTask, TestDeviceQueue>>,
+    config_notifier: Arc<Mutex<Option<crate::ConfigChangeNotifier>>>,
 }
 
 impl TestDevice {
@@ -1355,11 +1357,16 @@ impl TestDevice {
             queue_work,
             driver: driver_source.simple(),
             workers: Vec::new(),
+            config_notifier: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 impl VirtioDevice for TestDevice {
+    fn set_config_change_notifier(&mut self, notifier: crate::ConfigChangeNotifier) {
+        *self.config_notifier.lock() = Some(notifier);
+    }
+
     fn traits(&self) -> DeviceTraits {
         self.traits.clone()
     }
@@ -1498,20 +1505,22 @@ impl VirtioPciTestDevice {
         let msi_conn = MsiConnection::new();
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
 
+        let backend = TestDevice::new(
+            &driver_source,
+            DeviceTraits {
+                device_id: VirtioDeviceType::CONSOLE,
+                device_features: VirtioDeviceFeatures::new()
+                    .with_bank(0, 2 | VIRTIO_F_RING_INDIRECT_DESC | VIRTIO_F_RING_EVENT_IDX)
+                    .with_bank(1, VIRTIO_F_RING_PACKED),
+                max_queues: num_queues,
+                device_register_length,
+                ..Default::default()
+            },
+            queue_work,
+        );
+        let config_notifier = backend.config_notifier.clone();
         let dev = VirtioPciDevice::new(
-            Box::new(TestDevice::new(
-                &driver_source,
-                DeviceTraits {
-                    device_id: VirtioDeviceType::CONSOLE,
-                    device_features: VirtioDeviceFeatures::new()
-                        .with_bank(0, 2 | VIRTIO_F_RING_INDIRECT_DESC | VIRTIO_F_RING_EVENT_IDX)
-                        .with_bank(1, VIRTIO_F_RING_PACKED),
-                    max_queues: num_queues,
-                    device_register_length,
-                    ..Default::default()
-                },
-                queue_work,
-            )),
+            Box::new(backend),
             driver,
             mem.clone(),
             PciInterruptModel::Msix(&msi_conn.target()),
@@ -1527,6 +1536,7 @@ impl VirtioPciTestDevice {
         Self {
             pci_device: dev,
             test_intc,
+            config_notifier,
         }
     }
 
@@ -1541,6 +1551,84 @@ impl VirtioPciTestDevice {
             .mmio_write(address, &value.to_ne_bytes())
             .unwrap();
     }
+}
+
+#[async_test]
+async fn mmio_device_config_notifications_survive_stop_and_reset(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    let memory = GuestMemory::new("config-notify", test_mem.clone());
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let backend = TestDevice::new(
+        &source,
+        DeviceTraits {
+            device_id: VirtioDeviceType::CONSOLE,
+            max_queues: 1,
+            ..Default::default()
+        },
+        None,
+    );
+    let notifier = backend.config_notifier.clone();
+    let mut device = VirtioMmioDevice::new(
+        Box::new(backend),
+        &source.simple(),
+        memory,
+        LineInterrupt::detached(),
+        None,
+        0,
+        1,
+    )
+    .unwrap();
+    let notifier = notifier.lock().clone().unwrap();
+    notifier.notify();
+    yield_and_poll_device(&mut device).await;
+    assert_eq!(device.read_u32(0xfc), 1);
+    assert_eq!(device.read_u32(96), 0);
+    device.reset().await;
+    let guest = VirtioTestGuest::new_split(&driver, &test_mem, 1, 4, false);
+    guest
+        .setup_chipset_device(&mut device, guest.queue_features())
+        .await;
+    notifier.notify();
+    yield_and_poll_device(&mut device).await;
+    assert_eq!(device.read_u32(0xfc), 2);
+    assert_eq!(device.read_u32(96) & 2, 2);
+    device.write_u32(100, 2);
+    device.stop().await;
+    notifier.notify();
+    yield_and_poll_device(&mut device).await;
+    assert_eq!(device.read_u32(0xfc), 3);
+    assert_eq!(device.read_u32(96) & 2, 2);
+    device.reset().await;
+    assert_eq!(device.read_u32(0xfc), 0);
+    assert_eq!(device.read_u32(96), 0);
+    notifier.notify();
+    yield_and_poll_device(&mut device).await;
+    assert_eq!(device.read_u32(0xfc), 1);
+    assert_eq!(device.read_u32(96), 0);
+}
+
+#[async_test]
+async fn pci_device_config_notifications_update_generation_and_interrupt(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    let mut device = VirtioPciTestDevice::new(&driver, 1, &test_mem, None);
+    let guest = VirtioTestGuest::new_split(&driver, &test_mem, 1, 4, false);
+    guest
+        .setup_pci_device(&mut device, guest.queue_features())
+        .await;
+    device.config_notifier.lock().as_ref().unwrap().notify();
+    yield_and_poll_device(&mut device.pci_device).await;
+    assert_eq!((device.pci_device.read_u32(20) >> 8) & 0xff, 2);
+    assert_eq!(device.pci_device.read_u32(60) & 2, 2);
+    device
+        .config_notifier
+        .lock()
+        .as_ref()
+        .unwrap()
+        .request_reset();
+    yield_and_poll_device(&mut device.pci_device).await;
+    assert_eq!(device.pci_device.read_u32(20) & 0x40, 0x40);
+    device.pci_device.reset().await;
+    assert_eq!((device.pci_device.read_u32(20) >> 8) & 0xff, 0);
 }
 
 #[async_test]

@@ -9,17 +9,64 @@ use crate::DeviceTraits;
 use crate::QueueResources;
 use crate::queue::QueueState;
 use crate::spec::VirtioDeviceFeatures;
+use futures::task::AtomicWaker;
 use guestmem::MappedMemoryRegion;
 use inspect::InspectMut;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Signals a device configuration change independently of queue activity.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigChangeNotifier(Arc<ConfigChangeState>);
+
+#[derive(Debug, Default)]
+struct ConfigChangeState {
+    pending: AtomicU8,
+    waker: AtomicWaker,
+}
+
+pub(crate) enum ConfigChange {
+    Updated,
+    NeedsReset,
+}
+
+impl ConfigChangeNotifier {
+    /// Signals that configuration changed. Multiple pending updates may coalesce.
+    pub fn notify(&self) {
+        self.0.pending.fetch_or(1, Ordering::Release);
+        self.0.waker.wake();
+    }
+
+    /// Reports an unrecoverable device failure to the driver.
+    pub fn request_reset(&self) {
+        self.0.pending.fetch_or(3, Ordering::Release);
+        self.0.waker.wake();
+    }
+
+    pub(crate) fn poll(&self, cx: &mut std::task::Context<'_>) -> Option<ConfigChange> {
+        self.0.waker.register(cx.waker());
+        match self.0.pending.swap(0, Ordering::AcqRel) {
+            0 => None,
+            1 => Some(ConfigChange::Updated),
+            _ => Some(ConfigChange::NeedsReset),
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.pending.store(0, Ordering::Release);
+    }
+}
 
 /// Per-queue virtio device trait. Ergonomic async fn — not object-safe.
 ///
 /// Devices implement this trait. The blanket impl converts any
 /// `VirtioDevice` into a `DynVirtioDevice` for use behind `Box<dyn>`.
 pub trait VirtioDevice: InspectMut + Send {
+    /// Installs the transport's configuration-change notifier before queues start.
+    fn set_config_change_notifier(&mut self, _notifier: ConfigChangeNotifier) {}
+
     /// Device identity and capabilities.
     fn traits(&self) -> DeviceTraits;
 
@@ -123,6 +170,9 @@ pub trait VirtioDevice: InspectMut + Send {
 ///
 /// The device task, backend server, and resolver hold `Box<dyn DynVirtioDevice>`.
 pub trait DynVirtioDevice: InspectMut + Send {
+    /// Installs the transport's configuration-change notifier.
+    fn set_config_change_notifier(&mut self, notifier: ConfigChangeNotifier);
+
     /// Device identity and capabilities.
     fn traits(&self) -> DeviceTraits;
 
@@ -169,6 +219,10 @@ pub trait DynVirtioDevice: InspectMut + Send {
 }
 
 impl<T: VirtioDevice> DynVirtioDevice for T {
+    fn set_config_change_notifier(&mut self, notifier: ConfigChangeNotifier) {
+        VirtioDevice::set_config_change_notifier(self, notifier);
+    }
+
     fn traits(&self) -> DeviceTraits {
         VirtioDevice::traits(self)
     }
@@ -228,5 +282,43 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
 
     fn supports_save_restore(&self) -> bool {
         VirtioDevice::supports_save_restore(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::atomic::AtomicUsize,
+        task::{Context, Wake, Waker},
+    };
+
+    #[test]
+    fn config_notification_wakes_registered_transport() {
+        #[derive(Default)]
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let notifier = ConfigChangeNotifier::default();
+        let wakes = Arc::new(CountWake::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(notifier.poll(&mut cx).is_none());
+        notifier.clone().notify();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            notifier.poll(&mut cx),
+            Some(ConfigChange::Updated)
+        ));
+        assert!(notifier.poll(&mut cx).is_none());
+        notifier.request_reset();
+        notifier.notify();
+        assert!(matches!(
+            notifier.poll(&mut cx),
+            Some(ConfigChange::NeedsReset)
+        ));
     }
 }

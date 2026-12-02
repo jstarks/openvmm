@@ -9,6 +9,7 @@ use super::task::StartParams;
 use super::task::TransportState;
 use super::task::TransportStateResult;
 use super::task::run_device_task;
+use crate::ConfigChangeNotifier;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
 use crate::VirtioDoorbells;
@@ -99,12 +100,14 @@ pub(crate) struct VirtioTransportCore {
     pub pending_status_deferred: Option<DeferredWrite>,
     #[inspect(with = "Vec::len")]
     pub stalled_io: Vec<StalledIo>,
+    #[inspect(skip)]
+    config_change: ConfigChangeNotifier,
 }
 
 impl VirtioTransportCore {
     /// Create a new transport core, spawning the device task.
     pub fn new(
-        device: Box<dyn DynVirtioDevice>,
+        mut device: Box<dyn DynVirtioDevice>,
         driver: &impl Spawn,
         guest_memory: GuestMemory,
         doorbell_registration: Option<Arc<dyn DoorbellRegistration>>,
@@ -135,6 +138,8 @@ impl VirtioTransportCore {
             .with_version_1(true)
             .with_access_platform(true);
         let supports_save_restore = device.supports_save_restore();
+        let config_change = ConfigChangeNotifier::default();
+        device.set_config_change_notifier(config_change.clone());
 
         let (sender, receiver) = mesh::channel();
         let device_task = driver.spawn("virtio-device-task", async move {
@@ -159,6 +164,7 @@ impl VirtioTransportCore {
             guest_memory,
             pending_status_deferred: None,
             stalled_io: Vec::new(),
+            config_change,
         })
     }
 
@@ -204,6 +210,7 @@ impl VirtioTransportCore {
             // Deferred IO — drop pending writes and stalled accesses.
             pending_status_deferred,
             stalled_io,
+            config_change,
 
             // Reset below.
             doorbells,
@@ -218,6 +225,7 @@ impl VirtioTransportCore {
 
         drop(pending_status_deferred.take());
         stalled_io.clear();
+        config_change.clear();
 
         doorbells.clear();
         *device_status = VirtioDeviceStatus::new();
@@ -350,6 +358,12 @@ impl VirtioTransportCore {
     /// transition.
     pub fn poll_device(&mut self, ops: &mut dyn TransportOps, cx: &mut std::task::Context<'_>) {
         self.poll_waker = Some(cx.waker().clone());
+        if let Some(change) = self.config_change.poll(cx) {
+            if matches!(change, crate::device::ConfigChange::NeedsReset) {
+                self.device_status.set_device_needs_reset(true);
+            }
+            self.update_config_generation(ops);
+        }
 
         if let Poll::Ready(result) = self.state.poll(cx) {
             // Complete the deferred STATUS write before applying the

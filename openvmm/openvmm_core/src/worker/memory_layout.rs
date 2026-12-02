@@ -171,10 +171,6 @@ pub(super) fn validate_virtio_mem(
 ) -> anyhow::Result<()> {
     request.validate()?;
     anyhow::ensure!(
-        cfg!(target_os = "linux"),
-        "virtio-mem currently requires a Linux host"
-    );
-    anyhow::ensure!(
         hypervisor.with_isolation.is_none() && hypervisor.with_vtl2.is_none(),
         "virtio-mem does not support isolation or VTL2"
     );
@@ -187,6 +183,10 @@ pub(super) fn validate_virtio_mem(
         .find(|allocation| Some(&allocation.id) == request.allocation.as_ref())
         .context("virtio-mem allocation was not resolved")?;
     let memory = &allocation.memory;
+    anyhow::ensure!(
+        cfg!(target_os = "linux") || cfg!(windows) && memory.private_memory && !memory.hugepages,
+        "virtio-mem requires Linux or Windows private anonymous backing"
+    );
     anyhow::ensure!(
         (allocation.vnode as usize) < numa.nodes.len(),
         "virtio-mem allocation references an unknown guest node"
@@ -873,7 +873,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn virtio_mem_rejects_unsupported_memory_modes() {
         use openvmm_defs::config::{
@@ -909,19 +909,32 @@ mod tests {
             memory: *numa.nodes[0].mem.as_ref().unwrap(),
             file: None,
         }];
-        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+        assert_eq!(
+            validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok(),
+            cfg!(target_os = "linux")
+        );
         assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, true).is_err());
         numa.nodes[0].mem.as_mut().unwrap().private_memory = true;
         // Boot policy is independent of the dynamic allocation.
-        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+        assert_eq!(
+            validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok(),
+            cfg!(target_os = "linux")
+        );
         numa.nodes[0].mem.as_mut().unwrap().hugepages = true;
-        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+        assert_eq!(
+            validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok(),
+            cfg!(target_os = "linux")
+        );
         allocations[0].memory.private_memory = true;
         assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
         allocations[0].memory.private_memory = false;
         allocations[0].memory.hugepages = true;
-        assert!(validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok());
+        assert_eq!(
+            validate_virtio_mem(&request, &numa, &allocations, &hypervisor, false).is_ok(),
+            cfg!(target_os = "linux")
+        );
         allocations[0].memory.hugepages = false;
+        allocations[0].memory.private_memory = true;
         numa.nodes.push(NumaNode {
             mem: None,
             vps: VpAssignment::Empty,

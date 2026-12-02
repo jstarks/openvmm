@@ -212,6 +212,18 @@ impl MappingManagerClient {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn commit_private_ram(
+        &self,
+        range: MemoryRange,
+        numa_node: Option<u32>,
+    ) -> Result<(), RamError> {
+        self.req_send
+            .call(MappingRequest::CommitPrivateRam, (range, numa_node))
+            .await
+            .map_err(|error| RamError::Failed(error.to_string()))?
+    }
+
     /// Changes direct-cache eligibility without changing VA mappings.
     ///
     /// Revocation completes only after previously admitted readers drain.
@@ -387,6 +399,8 @@ pub enum MappingRequest {
     RevokeDynamicRam(Rpc<MemoryRange, Result<(), RamError>>),
     RamLockCount(FailableRpc<MemoryRange, u64>),
     DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    #[cfg(windows)]
+    CommitPrivateRam(Rpc<(MemoryRange, Option<u32>), Result<(), RamError>>),
     /// Returns all mappings that have [`MappingType::Ram`] type.
     GetDmaTargetMappings(Rpc<(), Vec<MappingParams>>),
     Inspect(inspect::Deferred),
@@ -540,6 +554,8 @@ pub enum MappingBacking {
     /// must not be transiently disabled and re-enabled — doing so would lose
     /// guest memory. The region manager asserts against this.
     Private,
+    /// Windows private anonymous capacity, reserved but initially uncommitted.
+    PrivateReserved,
 }
 
 impl MappingBacking {
@@ -552,7 +568,9 @@ impl MappingBacking {
         match self {
             MappingBacking::File { mappable, .. }
             | MappingBacking::FileNoReserve { mappable, .. } => Some(mappable),
-            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => None,
+            MappingBacking::CopyOnWriteFile { .. }
+            | MappingBacking::Private
+            | MappingBacking::PrivateReserved => None,
         }
     }
 
@@ -562,7 +580,9 @@ impl MappingBacking {
         match self {
             MappingBacking::File { file_offset, .. }
             | MappingBacking::FileNoReserve { file_offset, .. } => *file_offset,
-            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private => 0,
+            MappingBacking::CopyOnWriteFile { .. }
+            | MappingBacking::Private
+            | MappingBacking::PrivateReserved => 0,
         }
     }
 
@@ -572,7 +592,9 @@ impl MappingBacking {
     pub fn is_private(&self) -> bool {
         matches!(
             self,
-            MappingBacking::CopyOnWriteFile { .. } | MappingBacking::Private
+            MappingBacking::CopyOnWriteFile { .. }
+                | MappingBacking::Private
+                | MappingBacking::PrivateReserved
         )
     }
 }
@@ -687,6 +709,8 @@ pub enum MapperRequest {
     AbortUnplug(Rpc<MemoryRange, ()>),
     RamLockCount(Rpc<MemoryRange, u64>),
     DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
+    #[cfg(windows)]
+    CommitPrivateRam(Rpc<(MemoryRange, Option<u32>), Result<(), RamError>>),
     /// Mark this mapper as eager and respond when done. Sent after all
     /// replay `MapEager` Rpcs have completed, so the mapper task
     /// processes it after all replays.
@@ -808,6 +832,27 @@ impl MappingManagerTask {
                             Ok::<_, anyhow::Error>(())
                         })
                         .await
+                    })
+                    .await
+                }
+                #[cfg(windows)]
+                MappingRequest::CommitPrivateRam(rpc) => {
+                    rpc.handle(async |params| {
+                        if self.mappers.mappers.len() != 1 {
+                            return Err(RamError::Failed(
+                                "private RAM commit requires exactly one mapper".into(),
+                            ));
+                        }
+                        self.mappers
+                            .mappers
+                            .iter()
+                            .next()
+                            .unwrap()
+                            .1
+                            .req_send
+                            .call(MapperRequest::CommitPrivateRam, params)
+                            .await
+                            .map_err(|error| RamError::Failed(error.to_string()))?
                     })
                     .await
                 }
@@ -1485,6 +1530,56 @@ mod tests {
         .unwrap();
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].file_offset, SIZE);
+    }
+
+    #[pal_async::async_test]
+    async fn reserved_private_backing_rejects_multiple_mappers(spawn: impl Spawn) {
+        const SIZE: u64 = 0x10000;
+        let params = MappingParams {
+            range: MemoryRange::new(0..SIZE),
+            backing: MappingBacking::PrivateReserved,
+            writable: true,
+            mapping_type: MappingType::Ram,
+            policy: MemoryPolicy::none(),
+        };
+        let manager = MappingManager::new_without_primary(&spawn, SIZE, None);
+        let client = manager.client();
+        client.add_mapping(params.clone()).await.unwrap();
+        // Lazy registration does not instantiate the Windows-only mapping.
+        let new_mapper = || {
+            VaMapper::new(
+                client.req_send.clone(),
+                client.fault_send.clone(),
+                SIZE,
+                None,
+                None,
+                VaMapperConfig {
+                    eager: false,
+                    role: MapperRole::Secondary,
+                    supports_locking: true,
+                },
+            )
+        };
+        let _first = new_mapper().await.unwrap();
+        assert!(matches!(
+            new_mapper().await,
+            Err(VaMapperError::Registration(_))
+        ));
+        let regions = DmaRegionProvider {
+            req_send: client.req_send.clone(),
+        }
+        .get_regions()
+        .await
+        .unwrap();
+        assert!(regions.is_empty());
+
+        let mut task = MappingManagerTask::new(mesh::mpsc_channel().1);
+        let (first, _first_recv) = mesh::channel();
+        task.add_mapper(first, false).await.unwrap();
+        let (second, _second_recv) = mesh::channel();
+        task.add_mapper(second, false).await.unwrap();
+        assert!(task.add_mapping(params).await.is_err());
+        assert!(task.mappings.is_empty());
     }
 
     /// Helper: create a MappingManagerTask and add a mapping.

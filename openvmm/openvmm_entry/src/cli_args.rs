@@ -928,7 +928,7 @@ The openhcl personality requires explicit --hv --vtl2."#
     #[clap(long, value_name = "[pcie_port=PORT:]PATH")]
     pub virtio_pmem: Option<VirtioPmemArgs>,
 
-    /// add a Linux-host virtio-mem window (repeatable; at least 128 MiB capacity alignment and 2 MiB blocks, enlarged for explicit hugepages)
+    /// add a virtio-mem window (Linux, or Windows with explicit shared=off allocation; repeatable; at least 128 MiB capacity alignment and 2 MiB blocks)
     #[clap(long, value_name = "allocation=ID|capacity=SIZE[,requested=SIZE,bus=mmio|pci]", value_parser = parse_virtio_mem)]
     pub virtio_mem: Vec<VirtioMemCli>,
 

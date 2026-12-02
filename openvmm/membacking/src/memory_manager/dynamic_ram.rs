@@ -76,7 +76,9 @@ type Regions = Arc<Mutex<Vec<RegionState>>>;
 
 pub(crate) enum DynamicBacking {
     Shared(Mappable),
-    Private,
+    Private {
+        numa_node: Option<u32>,
+    },
     Hugetlb {
         mappable: Mappable,
         numa_node: Option<u32>,
@@ -84,7 +86,19 @@ pub(crate) enum DynamicBacking {
 }
 
 impl DynamicBacking {
-    async fn prepare(&self, offset: u64, len: u64) -> Result<(), RamError> {
+    async fn prepare(
+        &self,
+        range: MemoryRange,
+        offset: u64,
+        mappings: &MappingManagerClient,
+    ) -> Result<(), RamError> {
+        if let Self::Private { numa_node } = self {
+            #[cfg(windows)]
+            return mappings.commit_private_ram(range, *numa_node).await;
+            #[cfg(not(windows))]
+            let _ = (numa_node, mappings);
+        }
+        let len = range.len();
         let Self::Hugetlb {
             mappable,
             numa_node,
@@ -298,7 +312,7 @@ impl DynamicRam {
         };
         let range = MemoryRange::new(address..address + len);
         let revoke = if plug {
-            match self.backing.prepare(offset, len).await {
+            match self.backing.prepare(range, offset, &self.mappings).await {
                 Ok(()) => self
                     .mappings
                     .set_cache_eligibility(range, true)
@@ -326,7 +340,7 @@ impl DynamicRam {
                 DynamicBacking::Shared(mappable) | DynamicBacking::Hugetlb { mappable, .. } => {
                     mappable.discard(offset, len).map_err(anyhow::Error::from)
                 }
-                DynamicBacking::Private => self.mappings.discard_private_ram(range).await,
+                DynamicBacking::Private { .. } => self.mappings.discard_private_ram(range).await,
             };
             if let Err(error) = discard {
                 let error = error.to_string();
@@ -348,6 +362,218 @@ impl DynamicRam {
 
 pub(crate) fn regions(states: Vec<RegionState>) -> Regions {
     Arc::new(Mutex::new(states))
+}
+
+#[cfg(all(test, windows))]
+// UNSAFETY: Querying native allocation state without accessing reserved pages.
+#[expect(unsafe_code)]
+mod windows_tests {
+    use super::*;
+    use crate::{GuestMemoryBuilder, GuestMemoryManager, RamBackingRequest};
+    use futures::executor::block_on;
+    use guestmem::cached::with_access;
+    use guestmem::{AccessType, GuestMemory, GuestMemoryAccess};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use vmcore::ram_control::RamControl;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+        VirtualQuery,
+    };
+
+    const BLOCK: u64 = 2 * 1024 * 1024;
+    const BASE: u64 = BLOCK;
+
+    async fn build(capacity: u64) -> (GuestMemoryManager, GuestMemory, DynamicRamClient) {
+        let manager = GuestMemoryBuilder::new()
+            .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..BASE)]))
+            .add_backing(
+                RamBackingRequest::dynamic(MemoryRange::new(BASE..BASE + capacity), BLOCK)
+                    .private_memory(true)
+                    .host_numa_node(Some(0))
+                    .transparent_hugepages(true),
+            )
+            .build(BASE + capacity)
+            .await
+            .unwrap();
+        let memory = manager.client().guest_memory().await.unwrap();
+        let control = manager.dynamic_ram()[0].clone();
+        (manager, memory, control)
+    }
+
+    fn query(manager: &GuestMemoryManager, address: u64) -> MEMORY_BASIC_INFORMATION {
+        let pointer = manager
+            .va_mapper
+            .mapping()
+            .unwrap()
+            .as_ptr()
+            .wrapping_add(address as usize);
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        assert_ne!(
+            // SAFETY: VirtualQuery inspects the address without dereferencing it
+            // and receives a valid output buffer of the supplied size.
+            unsafe {
+                VirtualQuery(
+                    pointer.cast(),
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            },
+            0
+        );
+        info
+    }
+
+    #[pal_async::async_test]
+    async fn private_soft_large_pages_rearm_after_replug(_spawn: impl Spawn) {
+        use virt::ResolveMemoryFault;
+        let manager = GuestMemoryBuilder::new()
+            .supports_memory_fault_resolution(true)
+            .add_backing(
+                RamBackingRequest::dynamic(MemoryRange::new(BASE..BASE + 3 * BLOCK), BLOCK)
+                    .private_memory(true)
+                    .transparent_hugepages(true),
+            )
+            .build(BASE + 3 * BLOCK)
+            .await
+            .unwrap();
+        let memory = manager.client().guest_memory().await.unwrap();
+        let control = &manager.dynamic_ram()[0];
+        let fault = MemoryRange::new(BASE..BASE + 4096);
+        assert!(manager.va_mapper.resolve(fault, true).is_err());
+        assert!(memory.write_plain(BASE, &1u64).is_err());
+        assert_eq!(query(&manager, BASE).State, MEM_RESERVE);
+        control.plug(BASE, 2 * BLOCK).await.unwrap();
+        assert_eq!(query(&manager, BASE).Protect, PAGE_READONLY);
+        memory.write_plain(BASE, &123u64).unwrap();
+        memory.write_plain(BASE + BLOCK, &456u64).unwrap();
+        assert_eq!(query(&manager, BASE).Protect, PAGE_READWRITE);
+        assert_eq!(query(&manager, BASE + 2 * BLOCK).State, MEM_RESERVE);
+        control.unplug(BASE, BLOCK).await.unwrap();
+        assert!(memory.write_plain(BASE, &789u64).is_err());
+        assert!(manager.va_mapper.resolve(fault, true).is_err());
+        assert_eq!(query(&manager, BASE).State, MEM_RESERVE);
+        assert_eq!(memory.read_plain::<u64>(BASE + BLOCK).unwrap(), 456);
+        control.plug(BASE, BLOCK).await.unwrap();
+        assert_eq!(query(&manager, BASE).Protect, PAGE_READONLY);
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 0);
+        assert_eq!(
+            manager.va_mapper.resolve(fault, true).unwrap(),
+            MemoryRange::new(BASE..BASE + BLOCK)
+        );
+        assert_eq!(query(&manager, BASE).Protect, PAGE_READWRITE);
+        memory.write_plain(BASE, &789u64).unwrap();
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 789);
+        assert_eq!(query(&manager, BASE + BLOCK).Protect, PAGE_READWRITE);
+        manager.reset_dynamic_ram().await.unwrap();
+        assert_eq!(query(&manager, BASE).State, MEM_RESERVE);
+        control.plug(BASE, BLOCK).await.unwrap();
+        memory.write_plain(BASE, &101u64).unwrap();
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 101);
+    }
+
+    #[pal_async::async_test]
+    async fn private_capacity_commits_only_plugged_ranges(_spawn: impl Spawn) {
+        let capacity = 8 << 30;
+        let (manager, memory, control) = build(capacity).await;
+        let initial = query(&manager, BASE);
+        assert_eq!(initial.State, MEM_RESERVE);
+        assert_eq!(initial.RegionSize as u64, capacity);
+        assert!(memory.read_plain::<u64>(BASE).is_err());
+        assert!(
+            manager
+                .mapping_manager
+                .client()
+                .new_uncached_eager_mapper()
+                .await
+                .is_err()
+        );
+        control.plug(BASE, 3 * BLOCK).await.unwrap();
+        assert_eq!(query(&manager, BASE).State, MEM_COMMIT);
+        memory.write_plain(BASE, &11u64).unwrap();
+        memory.write_plain(BASE + BLOCK, &22u64).unwrap();
+        memory.write_plain(BASE + 2 * BLOCK, &33u64).unwrap();
+        let held = memory
+            .lock_user_gpns(AccessType::Read, &[(BASE + BLOCK) / 4096])
+            .unwrap();
+        assert!(matches!(
+            control.unplug(BASE + BLOCK, BLOCK).await,
+            Err(RamError::Busy)
+        ));
+        assert_eq!(query(&manager, BASE + BLOCK).State, MEM_COMMIT);
+        drop(held);
+        control.unplug(BASE + BLOCK, BLOCK).await.unwrap();
+        assert_eq!(query(&manager, BASE + BLOCK).State, MEM_RESERVE);
+        assert_eq!(
+            query(&manager, BASE + BLOCK).AllocationBase,
+            initial.AllocationBase
+        );
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 11);
+        assert_eq!(memory.read_plain::<u64>(BASE + 2 * BLOCK).unwrap(), 33);
+        assert!(memory.read_plain::<u64>(BASE + BLOCK).is_err());
+        control.plug(BASE + BLOCK, BLOCK).await.unwrap();
+        assert_eq!(memory.read_plain::<u64>(BASE + BLOCK).unwrap(), 0);
+        manager.reset_dynamic_ram().await.unwrap();
+        let reset = query(&manager, BASE);
+        assert_eq!(reset.State, MEM_RESERVE);
+        assert_eq!(reset.RegionSize as u64, capacity);
+        assert_eq!(reset.AllocationBase, initial.AllocationBase);
+        assert_eq!(control.plugged_size().await.unwrap(), 0);
+        control.plug(BASE, BLOCK).await.unwrap();
+        assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 0);
+    }
+
+    #[pal_async::async_test]
+    async fn private_decommit_waits_for_cached_reader(_spawn: impl Spawn) {
+        let (manager, memory, control) = build(3 * BLOCK).await;
+        control.plug(BASE, BLOCK).await.unwrap();
+        memory.write_plain(BASE, &123u64).unwrap();
+        let mapper = manager.va_mapper.clone();
+        let mut cache = memory.cache_range(BASE, 8);
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (closed_send, closed_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            with_access(|scope| {
+                let access = cache.access(scope);
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+                entered_send.send(()).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while mapper.refresh_cache(scope, BASE, 8).is_some() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                closed_send.send(()).unwrap();
+                release_recv.recv().unwrap();
+                assert_eq!(access.read_plain::<u64>(0).unwrap(), 123);
+            });
+        });
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let unplug = std::thread::spawn(move || block_on(control.unplug(BASE, BLOCK)));
+        closed_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(query(&manager, BASE).State, MEM_COMMIT);
+        release_send.send(()).unwrap();
+        reader.join().unwrap();
+        unplug.join().unwrap().unwrap();
+        assert_eq!(query(&manager, BASE).State, MEM_RESERVE);
+    }
+
+    #[pal_async::async_test]
+    async fn windows_rejects_shared_dynamic_backing(_spawn: impl Spawn) {
+        for request in [
+            RamBackingRequest::dynamic(MemoryRange::new(BASE..BASE + BLOCK), BLOCK),
+            RamBackingRequest::dynamic(MemoryRange::new(BASE..BASE + BLOCK), BLOCK)
+                .hugepages(Some(BLOCK)),
+        ] {
+            assert!(
+                GuestMemoryBuilder::new()
+                    .add_backing(request)
+                    .build(BASE + BLOCK)
+                    .await
+                    .is_err()
+            );
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

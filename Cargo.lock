@@ -4718,9 +4718,11 @@ name = "membacking"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "futures",
  "getrandom 0.4.2",
  "guestmem",
+ "guestmem_core",
  "hvdef",
  "inspect",
  "inspect_counters",
@@ -4736,6 +4738,7 @@ dependencies = [
  "thiserror 2.0.16",
  "tracing",
  "virt",
+ "vm_resource",
  "vmcore",
  "windows-sys 0.61.0",
 ]

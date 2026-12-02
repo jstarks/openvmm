@@ -289,6 +289,8 @@ impl std::fmt::Debug for HostAccess {
 
 mod mapping_state {
     use super::super::manager::CacheEligibility;
+    use super::super::ram_locks::RamLockRegion;
+    use super::super::ram_locks::RamLocks;
     use super::CacheBacking;
     use super::CacheInvalidation;
     use super::HostAccess;
@@ -306,6 +308,7 @@ mod mapping_state {
     pub(super) struct MappingState {
         mappings: RwLock<RangeMap<u64, MappingProps>>,
         cache_eligibility: RwLock<CacheEligibility>,
+        ram_locks: OnceLock<RamLocks>,
         invalidation: Arc<CacheInvalidation>,
         /// Weak to avoid a reference cycle with the partition.
         host_access: OnceLock<HostAccess>,
@@ -327,7 +330,20 @@ mod mapping_state {
         pub(super) fn set_cache_eligibility(&self, range: MemoryRange, eligible: bool) {
             let mut eligibility = self.cache_eligibility.write();
             eligibility.set(range, eligible);
+            if let Some(locks) = self.ram_locks.get() {
+                locks.update(range, &eligibility);
+            }
             self.invalidation.invalidate();
+        }
+
+        pub(super) fn configure_ram_locks(&self, regions: Vec<RamLockRegion>) {
+            self.ram_locks
+                .set(RamLocks::new(regions))
+                .expect("RAM lock geometry installed once");
+        }
+
+        pub(super) fn ram_locks(&self) -> Option<&RamLocks> {
+            self.ram_locks.get()
         }
 
         pub(super) fn host_access(&self) -> Option<&HostAccess> {
@@ -475,6 +491,50 @@ impl MapperTask {
                 }
             };
             match req {
+                MapperRequest::ConfigureRamLocks(rpc) => rpc.handle_sync(|regions| {
+                    self.inner.mappings.configure_ram_locks(regions);
+                }),
+                MapperRequest::PrepareUnplug(rpc) => rpc.handle_sync(|range| {
+                    self.inner
+                        .mappings
+                        .ram_locks()
+                        .is_none_or(|locks| locks.prepare_unplug(range))
+                }),
+                MapperRequest::AbortUnplug(rpc) => rpc.handle_sync(|range| {
+                    if let Some(locks) = self.inner.mappings.ram_locks() {
+                        locks.abort_unplug(range);
+                    }
+                }),
+                MapperRequest::RamLockCount(rpc) => rpc.handle_sync(|range| {
+                    self.inner
+                        .mappings
+                        .ram_locks()
+                        .map_or(0, |locks| locks.count(range))
+                }),
+                MapperRequest::DiscardPrivateRam(rpc) => rpc.handle_failable_sync(|range| {
+                    anyhow::ensure!(!range.is_empty(), "empty private discard range");
+                    anyhow::ensure!(pending.is_none(), "private RAM readers have not drained");
+                    anyhow::ensure!(
+                        self.inner
+                            .mappings
+                            .ram_locks()
+                            .is_some_and(|locks| locks.can_discard(range)),
+                        "private RAM lock admission is not closed"
+                    );
+                    let mappings = self.inner.mappings.read();
+                    let mut cursor = range.start();
+                    while cursor < range.end() {
+                        let Some((_, end, props)) = mappings.get_entry(&cursor) else {
+                            anyhow::bail!("private discard range is not mapped");
+                        };
+                        anyhow::ensure!(props.private, "discard range is not private RAM");
+                        cursor = range.end().min(*end + 1);
+                    }
+                    self.inner
+                        .mapping
+                        .decommit(range.start() as usize, range.len() as usize)?;
+                    Ok::<_, anyhow::Error>(())
+                }),
                 MapperRequest::Unmap(rpc) => {
                     assert!(
                         pending.is_none(),
@@ -1173,6 +1233,23 @@ unsafe impl GuestMemoryAccess for VaMapper {
         self.inner.supports_locking
     }
 
+    fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        match self.inner.mappings.ram_locks() {
+            Some(locks) => locks.acquire(gpns),
+            None => Ok(false),
+        }
+    }
+
+    fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+        self.lock_kernel_gpns(gpns)
+    }
+
+    fn unlock_gpns(&self, gpns: &[u64]) {
+        if let Some(locks) = self.inner.mappings.ram_locks() {
+            locks.release(gpns);
+        }
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         // No one should be using this as a GuestMemoryAccess for remote
         // mappings, but it's convenient to have the same type for both local
@@ -1324,6 +1401,10 @@ unsafe impl GuestMemoryAccess for VaMapper {
 
     fn sharing(&self) -> Option<GuestMemorySharing> {
         if !self.inner.supports_locking {
+            return None;
+        }
+        // External consumers cannot yet follow dynamic-RAM plug/lock state.
+        if self.inner.mappings.ram_locks().is_some() {
             return None;
         }
         // Private memory cannot be shared to a remote DMA process: anonymous

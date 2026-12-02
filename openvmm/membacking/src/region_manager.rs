@@ -286,10 +286,12 @@ struct RegionManagerTaskInner {
     dma_mappers: Vec<DmaMapper>,
     next_dma_mapper_id: u64,
     mapping_manager: MappingManagerClient,
+    dma_supported: bool,
 }
 
 #[derive(MeshPayload)]
 enum RegionRequest {
+    ProhibitDma(FailableRpc<(), ()>),
     AddRegion(Rpc<RegionParams, Result<RegionId, AddRegionError>>),
     RemoveRegion(Rpc<RegionId, ()>),
     MapRegion(FailableRpc<(RegionId, MapParams), ()>),
@@ -341,6 +343,7 @@ impl RegionManagerTask {
                 partitions: Vec::new(),
                 dma_mappers: Vec::new(),
                 next_dma_mapper_id: 0,
+                dma_supported: true,
             },
         }
     }
@@ -348,6 +351,14 @@ impl RegionManagerTask {
     async fn run(&mut self, req_recv: &mut mesh::Receiver<RegionRequest>) {
         while let Some(req) = req_recv.next().await {
             match req {
+                RegionRequest::ProhibitDma(rpc) => rpc.handle_failable_sync(|()| {
+                    anyhow::ensure!(
+                        self.inner.dma_mappers.is_empty(),
+                        "DMA targets already registered"
+                    );
+                    self.inner.dma_supported = false;
+                    Ok::<_, anyhow::Error>(())
+                }),
                 RegionRequest::AddMapping(rpc) => {
                     rpc.handle_failable(async |(id, params)| self.add_mapping(id, params).await)
                         .await
@@ -419,6 +430,10 @@ impl RegionManagerTask {
         target: Arc<dyn DmaTarget>,
         needs_fd: bool,
     ) -> anyhow::Result<DmaMapperId> {
+        anyhow::ensure!(
+            self.inner.dma_supported,
+            "device assignment is incompatible with dynamic RAM"
+        );
         // A host VA is always available and free to hand out, so always
         // maintain an eager VaMapper for this target.
         let va_mapper = self.inner.mapping_manager.new_mapper(true).await?;
@@ -933,6 +948,13 @@ impl RegionManager {
 }
 
 impl RegionManagerClient {
+    pub(crate) async fn prohibit_dma(&self) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(RegionRequest::ProhibitDma, ())
+            .await?;
+        Ok(())
+    }
+
     /// Adds a partition mapper.
     ///
     /// This may only be called in the same process as the region manager.
@@ -1410,6 +1432,38 @@ mod tests {
         assert!(t.task.regions[t.task.region_index(ram)].is_active);
         assert!(backend.events.lock().contains(&PartitionEvent::Map(range)));
         assert!(backend.events.lock().contains(&PartitionEvent::Pin(range)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn dynamic_ram_rejects_external_dma(_spawn: impl Spawn) {
+        let manager = crate::GuestMemoryBuilder::new()
+            .add_backing(crate::RamBackingRequest::dynamic(
+                MemoryRange::new(0..0x200000),
+                0x200000,
+            ))
+            .build(0x200000)
+            .await
+            .unwrap();
+        let target = Arc::new(RecordingDmaTarget::default());
+        assert!(
+            manager
+                .dma_mapper_client()
+                .unwrap()
+                .add_dma_mapper(target.clone(), false)
+                .await
+                .is_err()
+        );
+        assert!(target.events.lock().is_empty());
+        assert!(
+            manager
+                .client()
+                .guest_memory()
+                .await
+                .unwrap()
+                .sharing()
+                .is_none()
+        );
     }
 
     /// Records map/unmap calls for test assertions.

@@ -8,12 +8,14 @@
 use super::mappable::Mappable;
 use super::object_cache::ObjectCache;
 use super::object_cache::ObjectId;
+use super::ram_locks::RamLockRegion;
 use super::va_mapper::MapperRole;
 use super::va_mapper::VaMapper;
 use super::va_mapper::VaMapperConfig;
 use super::va_mapper::VaMapperError;
 use crate::RemoteProcess;
 use crate::region_manager::MappingType;
+use anyhow::Context;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::join_all;
@@ -31,6 +33,7 @@ use pal_async::task::Spawn;
 use slab::Slab;
 use std::sync::Arc;
 use thiserror::Error;
+use vmcore::ram_control::RamError;
 
 /// The mapping manager.
 #[derive(Debug, Inspect)]
@@ -158,17 +161,61 @@ pub struct MappingManagerClient {
 static MAPPER_CACHE: ObjectCache<VaMapper> = ObjectCache::new();
 
 impl MappingManagerClient {
+    #[cfg(test)]
+    pub(crate) async fn new_uncached_eager_mapper(&self) -> Result<Arc<VaMapper>, VaMapperError> {
+        Ok(Arc::new(
+            VaMapper::new(
+                self.req_send.clone(),
+                self.fault_send.clone(),
+                self.max_addr,
+                None,
+                self.minimum_va_alignment,
+                VaMapperConfig {
+                    eager: true,
+                    role: MapperRole::Secondary,
+                    supports_locking: self.supports_locking,
+                },
+            )
+            .await?,
+        ))
+    }
+
+    pub(crate) async fn configure_ram_locks(
+        &self,
+        regions: Vec<RamLockRegion>,
+    ) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(MappingRequest::ConfigureRamLocks, regions)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn revoke_dynamic_ram(&self, range: MemoryRange) -> Result<(), RamError> {
+        self.req_send
+            .call(MappingRequest::RevokeDynamicRam, range)
+            .await
+            .map_err(|error| RamError::Failed(error.to_string()))?
+    }
+
+    pub(crate) async fn ram_lock_count(&self, range: MemoryRange) -> anyhow::Result<u64> {
+        Ok(self
+            .req_send
+            .call_failable(MappingRequest::RamLockCount, range)
+            .await?)
+    }
+
+    /// Discards private pages after lock admission closure and cache retirement.
+    pub(crate) async fn discard_private_ram(&self, range: MemoryRange) -> anyhow::Result<()> {
+        self.req_send
+            .call_failable(MappingRequest::DiscardPrivateRam, range)
+            .await?;
+        Ok(())
+    }
+
     /// Changes direct-cache eligibility without changing VA mappings.
     ///
     /// Revocation completes only after previously admitted readers drain.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "production caller arrives with the dynamic RAM owner"
-        )
-    )]
-    pub async fn set_cache_eligibility(
+    pub(crate) async fn set_cache_eligibility(
         &self,
         range: MemoryRange,
         eligible: bool,
@@ -336,6 +383,10 @@ pub enum MappingRequest {
     AddMapping(FailableRpc<MappingParams, ()>),
     RemoveMappings(Rpc<MemoryRange, ()>),
     SetCacheEligibility(FailableRpc<(MemoryRange, bool), ()>),
+    ConfigureRamLocks(FailableRpc<Vec<RamLockRegion>, ()>),
+    RevokeDynamicRam(Rpc<MemoryRange, Result<(), RamError>>),
+    RamLockCount(FailableRpc<MemoryRange, u64>),
+    DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
     /// Returns all mappings that have [`MappingType::Ram`] type.
     GetDmaTargetMappings(Rpc<(), Vec<MappingParams>>),
     Inspect(inspect::Deferred),
@@ -351,6 +402,8 @@ struct MappingManagerTask {
     fault_recv: futures::stream::Fuse<mesh::Receiver<(MapperId, MemoryRange)>>,
     #[inspect(skip)]
     cache_eligibility: CacheEligibility,
+    #[inspect(skip)]
+    ram_locks: Option<Vec<RamLockRegion>>,
 }
 
 #[derive(Debug, Default)]
@@ -622,6 +675,11 @@ pub enum MapperRequest {
     Unmap(Rpc<MemoryRange, ()>),
     /// Change cache readiness, draining readers on revocation but retaining VA.
     SetCacheEligibility(Rpc<(MemoryRange, bool), ()>),
+    ConfigureRamLocks(Rpc<Vec<RamLockRegion>, ()>),
+    PrepareUnplug(Rpc<MemoryRange, bool>),
+    AbortUnplug(Rpc<MemoryRange, ()>),
+    RamLockCount(Rpc<MemoryRange, u64>),
+    DiscardPrivateRam(FailableRpc<MemoryRange, ()>),
     /// Mark this mapper as eager and respond when done. Sent after all
     /// replay `MapEager` Rpcs have completed, so the mapper task
     /// processes it after all replays.
@@ -637,6 +695,7 @@ impl MappingManagerTask {
             mappings: Vec::new(),
             fault_recv: fault_recv.fuse(),
             cache_eligibility: CacheEligibility::default(),
+            ram_locks: None,
         }
     }
 
@@ -653,6 +712,26 @@ impl MappingManagerTask {
                 }
             };
             match req {
+                MappingRequest::ConfigureRamLocks(rpc) => {
+                    rpc.handle_failable(async |regions| {
+                        anyhow::ensure!(
+                            self.ram_locks.is_none(),
+                            "RAM lock geometry already installed"
+                        );
+                        self.ram_locks = Some(regions);
+                        for (_, mapper) in self.mappers.mappers.iter() {
+                            mapper
+                                .req_send
+                                .call(
+                                    MapperRequest::ConfigureRamLocks,
+                                    self.ram_locks.as_ref().unwrap().clone(),
+                                )
+                                .await?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await
+                }
                 MappingRequest::AddMapper(rpc) => {
                     rpc.handle_failable(async |params: AddMapperParams| {
                         // Private memory keeps its contents in a single
@@ -693,25 +772,60 @@ impl MappingManagerTask {
                 }
                 MappingRequest::SetCacheEligibility(rpc) => {
                     rpc.handle_failable(async |(range, eligible)| {
-                        self.cache_eligibility.set(range, eligible);
-                        let senders: Vec<_> = self
+                        self.set_cache_eligibility(range, eligible).await
+                    })
+                    .await
+                }
+                MappingRequest::RevokeDynamicRam(rpc) => {
+                    rpc.handle(async |range| self.revoke_dynamic_ram(range).await)
+                        .await
+                }
+                MappingRequest::DiscardPrivateRam(rpc) => {
+                    rpc.handle_failable(async |range| {
+                        anyhow::ensure!(
+                            self.mappers.mappers.len() == 1,
+                            "private RAM discard requires exactly one mapper"
+                        );
+                        let send = self
                             .mappers
                             .mappers
                             .iter()
-                            .map(|(_, mapper)| mapper.req_send.clone())
-                            .collect();
-                        let update = async move {
-                            let results = join_all(senders.into_iter().map(|send| async move {
-                                send.call(MapperRequest::SetCacheEligibility, (range, eligible))
-                                    .await
+                            .next()
+                            .unwrap()
+                            .1
+                            .req_send
+                            .clone();
+                        self.with_fault_progress(async move {
+                            send.call_failable(MapperRequest::DiscardPrivateRam, range)
+                                .await?;
+                            Ok::<_, anyhow::Error>(())
+                        })
+                        .await
+                    })
+                    .await
+                }
+                MappingRequest::RamLockCount(rpc) => {
+                    let senders: Vec<_> = self
+                        .mappers
+                        .mappers
+                        .iter()
+                        .map(|(_, mapper)| mapper.req_send.clone())
+                        .collect();
+                    rpc.handle_failable(async |range| {
+                        self.with_fault_progress(async move {
+                            let counts = join_all(senders.into_iter().map(async |send| {
+                                send.call(MapperRequest::RamLockCount, range).await
                             }))
                             .await;
-                            for result in results {
-                                result?;
+                            let mut total = 0u64;
+                            for count in counts {
+                                total = total
+                                    .checked_add(count?)
+                                    .context("page lock count overflow")?;
                             }
-                            Ok::<_, anyhow::Error>(())
-                        };
-                        self.with_fault_progress(update).await
+                            Ok::<_, anyhow::Error>(total)
+                        })
+                        .await
                     })
                     .await
                 }
@@ -742,6 +856,14 @@ impl MappingManagerTask {
         req_send: mesh::Sender<MapperRequest>,
         eager: bool,
     ) -> Result<MapperId, MappingError> {
+        if let Some(regions) = &self.ram_locks {
+            req_send
+                .call(MapperRequest::ConfigureRamLocks, regions.clone())
+                .await
+                .map_err(|error| {
+                    MappingError::new(MemoryRange::EMPTY, std::io::Error::other(error))
+                })?;
+        }
         for &range in &self.cache_eligibility.excluded {
             req_send
                 .call(MapperRequest::SetCacheEligibility, (range, false))
@@ -787,6 +909,77 @@ impl MappingManagerTask {
         }
 
         Ok(mapper_id)
+    }
+
+    async fn set_cache_eligibility(
+        &mut self,
+        range: MemoryRange,
+        eligible: bool,
+    ) -> anyhow::Result<()> {
+        self.cache_eligibility.set(range, eligible);
+        let senders: Vec<_> = self
+            .mappers
+            .mappers
+            .iter()
+            .map(|(_, mapper)| mapper.req_send.clone())
+            .collect();
+        self.with_fault_progress(async move {
+            let results = join_all(senders.into_iter().map(async |send| {
+                send.call(MapperRequest::SetCacheEligibility, (range, eligible))
+                    .await
+            }))
+            .await;
+            for result in results {
+                result?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn revoke_dynamic_ram(&mut self, range: MemoryRange) -> Result<(), RamError> {
+        let senders: Vec<_> = self
+            .mappers
+            .mappers
+            .iter()
+            .map(|(_, mapper)| mapper.req_send.clone())
+            .collect();
+        let prepare = self
+            .with_fault_progress(async {
+                join_all(
+                    senders
+                        .iter()
+                        .map(async |send| send.call(MapperRequest::PrepareUnplug, range).await),
+                )
+                .await
+            })
+            .await;
+        let mut busy = false;
+        for result in prepare {
+            busy |= !result.map_err(|error| RamError::Failed(error.to_string()))?;
+        }
+        if busy {
+            // Restore admission everywhere before reporting a side-effect-free BUSY.
+            let abort = self
+                .with_fault_progress(async {
+                    join_all(
+                        senders
+                            .iter()
+                            .map(async |send| send.call(MapperRequest::AbortUnplug, range).await),
+                    )
+                    .await
+                })
+                .await;
+            for result in abort {
+                result.map_err(|error| RamError::Failed(error.to_string()))?;
+            }
+            return Err(RamError::Busy);
+        }
+        // Mapper registration remains serialized across prepare and revocation.
+        // A later mapper replays the exclusion before it can expose memory.
+        self.set_cache_eligibility(range, false)
+            .await
+            .map_err(|error| RamError::Failed(error.to_string()))
     }
 
     fn remove_mapper(&mut self, id: MapperId) {
@@ -2023,6 +2216,58 @@ mod tests {
             mapping_type: MappingType::Ram,
             policy: MemoryPolicy::none(),
         }
+    }
+
+    #[pal_async::async_test]
+    async fn page_locks_do_not_wait_for_memory_owner(_spawn: impl Spawn) {
+        use guestmem::{AccessType, GuestMemory};
+        use std::{sync::mpsc, time::Duration};
+
+        let (thread, driver) = pal_async::DefaultPool::spawn_on_thread("lock-owner");
+        let manager = MappingManager::new_without_primary(&driver, 0x10000, None);
+        let client = manager.client().clone();
+        let range = MemoryRange::new(0..4096);
+        client
+            .configure_ram_locks(vec![RamLockRegion {
+                range,
+                block_size: 4096,
+            }])
+            .await
+            .unwrap();
+        client.add_mapping(test_mapping(0, true)).await.unwrap();
+        let mapper = client.new_mapper(true).await.unwrap();
+        let memory = GuestMemory::new("local-lock-test", mapper.clone());
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (release_send, release_recv) = mpsc::channel();
+        driver
+            .spawn("stalled-owner", async move {
+                entered_send.send(()).unwrap();
+                release_recv.recv().unwrap();
+            })
+            .detach();
+        entered_recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done_send, done_recv) = mpsc::channel();
+        let locker = std::thread::spawn(move || {
+            for kernel in [false, true] {
+                if kernel {
+                    drop(memory.lock_kernel_gpns(AccessType::Read, &[0]).unwrap());
+                } else {
+                    drop(memory.lock_user_gpns(AccessType::Read, &[0]).unwrap());
+                }
+            }
+            done_send.send(()).unwrap();
+        });
+        let completed = done_recv.recv_timeout(Duration::from_secs(5));
+        release_send.send(()).unwrap();
+        locker.join().unwrap();
+        completed.expect("page lock/unlock waited for the owner executor");
+        assert_eq!(client.ram_lock_count(range).await.unwrap(), 0);
+        client.revoke_dynamic_ram(range).await.unwrap();
+        drop(mapper);
+        drop(client);
+        drop(manager);
+        drop(driver);
+        thread.join().unwrap();
     }
 
     #[pal_async::async_test]

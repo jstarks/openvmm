@@ -18,6 +18,7 @@ use sparse_mmap::AsMappableRef;
 use std::io;
 use test_with_tracing::test;
 use virtio::PciInterruptModel;
+use virtio::VirtioDeviceControl;
 use virtio::VirtioPciDevice;
 use virtio::spec::pci::VIRTIO_PCI_COMMON_CFG_SIZE;
 use virtio::spec::pci::VirtioPciCapType;
@@ -102,6 +103,7 @@ fn new_device(driver: &DefaultDriver) -> VirtioPciDevice {
     let device = Device::new(&source, file, true).unwrap();
     let mut device = VirtioPciDevice::new(
         Box::new(device),
+        VirtioDeviceControl::new(),
         driver,
         GuestMemory::allocate(4096),
         PciInterruptModel::IntX(PciInterruptPin::IntA, LineInterrupt::detached()),
@@ -149,6 +151,17 @@ async fn read_config(device: &mut VirtioPciDevice) -> [u64; 2] {
     config
 }
 
+fn generation(device: &mut VirtioPciDevice) -> u8 {
+    let mut bytes = [0; 4];
+    device
+        .mmio_read(
+            BAR0 + u64::from(VirtioPciCommonCfg::DEVICE_STATUS.0),
+            &mut bytes,
+        )
+        .unwrap();
+    bytes[1]
+}
+
 #[async_test]
 async fn config_fallback_requires_memory_address(driver: DefaultDriver) {
     let file = tempfile::tempfile().unwrap();
@@ -159,16 +172,20 @@ async fn config_fallback_requires_memory_address(driver: DefaultDriver) {
     for (offset, expected) in [(0x00, 0), (0x04, 0), (0x08, PMEM_SIZE as u32), (0x0c, 0)] {
         assert_eq!(device.read_registers_u32(offset).await, 0);
         for address in [None, Some(0)] {
+            let mut bytes = [0; 4];
+            let context = DeviceConfigReadContext {
+                shared_memory_address: address,
+                ..Default::default()
+            };
+            let revision = device.read_config(offset, &mut bytes, context).await;
+            assert_eq!(revision, device.config_revision(context));
+            assert!(!revision.is_fixed());
             assert_eq!(
-                device
-                    .read_registers_u32_with_context(
-                        offset,
-                        DeviceConfigReadContext {
-                            features: VirtioDeviceFeatures::new(),
-                            shared_memory_address: address,
-                        },
-                    )
-                    .await,
+                revision == device.config_revision(DeviceConfigReadContext::default()),
+                address.is_none()
+            );
+            assert_eq!(
+                u32::from_le_bytes(bytes),
                 if address.is_some() { expected } else { 0 },
             );
         }
@@ -212,14 +229,18 @@ async fn config_fallback_tracks_pci_memory_range(driver: DefaultDriver) {
     }
 
     let relocated = 0x56_7800_0000;
+    let before = generation(&mut device);
     set_pmem_address(&mut device, relocated);
     assert_eq!(read_config(&mut device).await, [relocated, PMEM_SIZE]);
+    let after = generation(&mut device);
+    assert_ne!(before, after);
 
     device.stop().await;
     let saved = device.save().await.unwrap();
     set_pmem_address(&mut device, PMEM_ADDRESS);
     device.restore(saved).await.unwrap();
     assert_eq!(read_config(&mut device).await, [relocated, PMEM_SIZE]);
+    assert_eq!(generation(&mut device), after);
 }
 
 #[async_test]
@@ -227,6 +248,11 @@ async fn shared_memory_negotiation_and_reset(driver: DefaultDriver) {
     let mut device = new_device(&driver);
     negotiate(&mut device, true);
     assert_eq!(read_config(&mut device).await, [0, 0]);
+    let before = generation(&mut device);
+    set_pmem_address(&mut device, PMEM_ADDRESS + PMEM_SIZE);
+    assert_eq!(read_config(&mut device).await, [0, 0]);
+    assert_eq!(generation(&mut device), before);
+    set_pmem_address(&mut device, PMEM_ADDRESS);
 
     write_common(&mut device, VirtioPciCommonCfg::DEVICE_STATUS, 0);
     negotiate(&mut device, false);

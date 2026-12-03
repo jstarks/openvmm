@@ -117,12 +117,13 @@ mod linux {
                             Resource::new(virtio_handle),
                             VirtioResolveInput {
                                 driver_source: &driver_source,
+                                control: None,
                             },
                         )
                         .await
                         .context("failed to resolve virtio-blk device")?;
 
-                    VhostUserDeviceServer::new(resolved.0)
+                    VhostUserDeviceServer::new(resolved.0)?
                 }
             };
 

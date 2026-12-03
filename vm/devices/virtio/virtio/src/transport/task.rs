@@ -8,6 +8,7 @@
 //! The transports become thin MMIO/PCI forwarders that send RPCs to
 //! the task.
 
+use super::core::ConfigCursor;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
 use crate::device::DeviceConfigReadContext;
@@ -37,7 +38,9 @@ pub enum DeviceCommand {
     /// Guest writes status=0 — stop all queues, reset device.
     Disable(Rpc<(), ()>),
     /// ChangeDeviceState::stop() — stop queues, return states for resume.
-    Stop(Rpc<(), Vec<Option<QueueState>>>),
+    Stop(Rpc<DeviceConfigReadContext, Vec<Option<QueueState>>>),
+    /// Establish the restored observation baseline before serving subsequent reads.
+    RebaseConfig(DeviceConfigReadContext),
     /// ChangeDeviceState::start() — restart queues with saved states.
     Start(FailableRpc<StartParams, ()>),
     /// ChangeDeviceState::reset() — stop queues, reset device.
@@ -256,9 +259,10 @@ impl DeviceTask {
 }
 
 /// Runs the device task, processing commands from the transport.
-pub async fn run_device_task(
+pub(super) async fn run_device_task(
     device: Box<dyn DynVirtioDevice>,
     mut recv: mesh::Receiver<DeviceCommand>,
+    cursor: std::sync::Arc<parking_lot::Mutex<ConfigCursor>>,
 ) {
     let mut task = DeviceTask {
         max_queues: device.traits().max_queues,
@@ -274,7 +278,15 @@ pub async fn run_device_task(
                 rpc.handle(async |()| task.disable().await).await;
             }
             DeviceCommand::Stop(rpc) => {
-                rpc.handle(async |()| task.stop().await).await;
+                rpc.handle(async |context| {
+                    let queues = task.stop().await;
+                    if task.device.supports_save_restore() {
+                        let revision = task.device.config_revision(context);
+                        cursor.lock().stopped(revision);
+                    }
+                    queues
+                })
+                .await;
             }
             DeviceCommand::Start(rpc) => {
                 // Start is used by ChangeDeviceState::start(), which is
@@ -284,6 +296,10 @@ pub async fn run_device_task(
                 // so failures can be handled by the transport.
                 rpc.handle_failable(async |params| task.start(params).await)
                     .await;
+            }
+            DeviceCommand::RebaseConfig(context) => {
+                let revision = task.device.config_revision(context);
+                cursor.lock().rebase(revision);
             }
             DeviceCommand::Reset(rpc) => {
                 rpc.handle(async |()| task.reset().await).await;
@@ -300,19 +316,10 @@ pub async fn run_device_task(
                 completion,
                 deferred,
             } => {
-                let start_word = offset & !3;
-                let end = offset as usize + len as usize;
-                let mut buf = [0u8; 12];
-                for word_off in (start_word as usize..end).step_by(4) {
-                    let val = task
-                        .device
-                        .read_registers_u32_with_context(word_off as u16, context)
-                        .await;
-                    let i = word_off - start_word as usize;
-                    buf[i..i + 4].copy_from_slice(&val.to_ne_bytes());
-                }
-                let byte_off = (offset - start_word) as usize;
-                let data = &buf[byte_off..byte_off + len as usize];
+                let mut buf = [0; 8];
+                let data = &mut buf[..usize::from(len)];
+                let revision = task.device.read_config(offset, data, context).await;
+                cursor.lock().observe(revision);
                 match completion {
                     ConfigReadCompletion::Exact => deferred.complete(data),
                     ConfigReadCompletion::LeftAlignedDword => {
@@ -365,14 +372,21 @@ pub async fn run_device_task(
 pub fn defer_config_read(
     sender: &mesh::Sender<DeviceCommand>,
     offset: u16,
-    len: u8,
+    len: usize,
     context: DeviceConfigReadContext,
     completion: ConfigReadCompletion,
 ) -> IoResult {
+    let max = match completion {
+        ConfigReadCompletion::Exact => 8,
+        ConfigReadCompletion::LeftAlignedDword => 4,
+    };
+    if !(1..=max).contains(&len) {
+        return IoResult::Err(chipset_device::io::IoError::InvalidAccessSize);
+    }
     let (deferred, token) = defer_read();
     sender.send(DeviceCommand::ReadConfig {
         offset,
-        len,
+        len: len as u8,
         context,
         completion,
         deferred,

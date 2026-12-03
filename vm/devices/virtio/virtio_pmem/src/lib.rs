@@ -21,6 +21,7 @@ use task_control::Cancelled;
 use task_control::InspectTaskMut;
 use task_control::StopTask;
 use task_control::TaskControl;
+use virtio::ConfigRevision;
 use virtio::DeviceTraits;
 use virtio::DeviceTraitsSharedMemory;
 use virtio::QueueResources;
@@ -123,12 +124,32 @@ impl Device {
             writable,
         })
     }
+
+    fn presented_range(&self, context: DeviceConfigReadContext) -> PmemConfig {
+        let Some(start) = context.shared_memory_address.filter(|_| {
+            context.features.device_specific_low() & (1 << VIRTIO_PMEM_F_SHMEM_REGION) == 0
+        }) else {
+            return PmemConfig { start: 0, size: 0 };
+        };
+        PmemConfig {
+            start,
+            size: self.len as u64,
+        }
+    }
 }
 
 #[repr(C)]
 struct PmemConfig {
     start: u64,
     size: u64,
+}
+
+impl PmemConfig {
+    fn revision(&self) -> ConfigRevision {
+        // The size is fixed. A BAR is aligned, so bit zero distinguishes a
+        // valid range at GPA zero from the all-zero, unmapped configuration.
+        ConfigRevision::new(if self.size == 0 { 0 } else { self.start | 1 })
+    }
 }
 
 /// The driver can discover the memory range via the shared memory capability.
@@ -155,36 +176,29 @@ impl VirtioDevice for Device {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        self.read_registers_u32_with_context(
-            offset,
-            DeviceConfigReadContext {
-                features: VirtioDeviceFeatures::new(),
-                shared_memory_address: None,
-            },
-        )
-        .await
+    async fn read_registers_u32(&mut self, _offset: u16) -> u32 {
+        // Without a transport mapping there is no address range to report.
+        0
     }
 
-    async fn read_registers_u32_with_context(
+    fn config_revision(&self, context: DeviceConfigReadContext) -> ConfigRevision {
+        self.presented_range(context).revision()
+    }
+
+    async fn read_config(
         &mut self,
         offset: u16,
+        dst: &mut [u8],
         context: DeviceConfigReadContext,
-    ) -> u32 {
-        if context.features.device_specific_low() & (1 << VIRTIO_PMEM_F_SHMEM_REGION) != 0 {
-            return 0;
+    ) -> ConfigRevision {
+        dst.fill(0);
+        let range = self.presented_range(context);
+        let fields = [range.start.to_le_bytes(), range.size.to_le_bytes()];
+        if let Some(bytes) = fields.as_flattened().get(usize::from(offset)..) {
+            let n = dst.len().min(bytes.len());
+            dst[..n].copy_from_slice(&bytes[..n]);
         }
-
-        let Some(start) = context.shared_memory_address else {
-            return 0;
-        };
-        match offset {
-            0x00 => start as u32,
-            0x04 => (start >> 32) as u32,
-            0x08 => self.len as u32,
-            0x0c => (self.len as u64 >> 32) as u32,
-            _ => 0,
-        }
+        range.revision()
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}

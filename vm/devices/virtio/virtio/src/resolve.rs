@@ -26,4 +26,8 @@ impl<T: 'static + VirtioDevice> From<T> for ResolvedVirtioDevice {
 pub struct VirtioResolveInput<'a> {
     /// The VM driver source.
     pub driver_source: &'a VmTaskDriverSource,
+    /// Device-wide control, absent on adapters without configuration notification
+    /// support. Devices requiring notifications or reset reporting must reject
+    /// `None` rather than running with a disconnected control.
+    pub control: Option<&'a crate::VirtioDeviceControl>,
 }

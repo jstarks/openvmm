@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 /// Transport state relevant to device configuration reads.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct DeviceConfigReadContext {
     /// Features selected by the driver.
     pub features: VirtioDeviceFeatures,
@@ -24,11 +24,68 @@ pub struct DeviceConfigReadContext {
     pub shared_memory_address: Option<u64>,
 }
 
+/// An equality token for a device's guest-visible configuration, not an ordered
+/// counter. The default token denotes fixed configuration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfigRevision(Option<u64>);
+
+impl ConfigRevision {
+    /// The device never presents versioned configuration.
+    pub const FIXED: Self = Self(None);
+
+    /// Create a versioned token from a device-defined value.
+    pub const fn new(value: u64) -> Self {
+        Self(Some(value))
+    }
+
+    /// Whether this token denotes fixed configuration.
+    pub const fn is_fixed(self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// Per-queue virtio device trait. Ergonomic async fn — not object-safe.
 ///
 /// Devices implement this trait. The blanket impl converts any
 /// `VirtioDevice` into a `DynVirtioDevice` for use behind `Box<dyn>`.
 pub trait VirtioDevice: InspectMut + Send {
+    /// Sample the revision of the configuration presented in `context`, without
+    /// reading registers. Equal revisions must describe identical configuration
+    /// bytes. Devices whose configuration can change must always return a
+    /// versioned token, even before the first change.
+    fn config_revision(&self, _context: DeviceConfigReadContext) -> ConfigRevision {
+        ConfigRevision::FIXED
+    }
+
+    /// Read a range from one configuration publication and return its revision.
+    /// The bytes and token must come from the same snapshot, using the same
+    /// token as [`Self::config_revision`] for that snapshot. Devices with
+    /// changing configuration must override both methods.
+    fn read_config(
+        &mut self,
+        offset: u16,
+        dst: &mut [u8],
+        _context: DeviceConfigReadContext,
+    ) -> impl Future<Output = ConfigRevision> + Send {
+        async move {
+            let mut address = usize::from(offset);
+            let mut remaining = dst;
+            while !remaining.is_empty() {
+                let start = address & 3;
+                let n = remaining.len().min(4 - start);
+                let Ok(word) = u16::try_from(address & !3) else {
+                    remaining.fill(0);
+                    break;
+                };
+                let bytes = self.read_registers_u32(word).await.to_le_bytes();
+                remaining[..n].copy_from_slice(&bytes[start..start + n]);
+                remaining = &mut remaining[n..];
+                address += n;
+            }
+            ConfigRevision::FIXED
+        }
+    }
+
     /// Device identity and capabilities.
     fn traits(&self) -> DeviceTraits;
 
@@ -54,17 +111,6 @@ pub trait VirtioDevice: InspectMut + Send {
 
     /// Read device-specific config registers.
     fn read_registers_u32(&mut self, offset: u16) -> impl Future<Output = u32> + Send;
-
-    /// Read config registers that depend on current transport state.
-    ///
-    /// Defaults to [`Self::read_registers_u32`] for transport-independent config.
-    fn read_registers_u32_with_context(
-        &mut self,
-        offset: u16,
-        _context: DeviceConfigReadContext,
-    ) -> impl Future<Output = u32> + Send {
-        self.read_registers_u32(offset)
-    }
 
     /// Write device-specific config registers.
     fn write_registers_u32(&mut self, offset: u16, val: u32) -> impl Future<Output = ()> + Send;
@@ -131,6 +177,8 @@ pub trait VirtioDevice: InspectMut + Send {
     /// fail with `SaveError::NotSupported`. Devices with host-side session
     /// state that cannot be serialized (e.g., virtio-9p, virtiofs) should
     /// leave this as `false`.
+    /// A device opting in must quiesce config producers for the stopped
+    /// snapshot and restore its guest-visible data before resuming.
     fn supports_save_restore(&self) -> bool {
         false
     }
@@ -143,6 +191,15 @@ pub trait VirtioDevice: InspectMut + Send {
 ///
 /// The device task, backend server, and resolver hold `Box<dyn DynVirtioDevice>`.
 pub trait DynVirtioDevice: InspectMut + Send {
+    fn config_revision(&self, context: DeviceConfigReadContext) -> ConfigRevision;
+
+    fn read_config<'a>(
+        &'a mut self,
+        offset: u16,
+        dst: &'a mut [u8],
+        context: DeviceConfigReadContext,
+    ) -> Pin<Box<dyn Future<Output = ConfigRevision> + Send + 'a>>;
+
     /// Device identity and capabilities.
     fn traits(&self) -> DeviceTraits;
 
@@ -152,13 +209,6 @@ pub trait DynVirtioDevice: InspectMut + Send {
     /// Read device-specific config registers.
     fn read_registers_u32(&mut self, offset: u16)
     -> Pin<Box<dyn Future<Output = u32> + Send + '_>>;
-
-    /// Read config registers with current transport state.
-    fn read_registers_u32_with_context(
-        &mut self,
-        offset: u16,
-        context: DeviceConfigReadContext,
-    ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>>;
 
     /// Write device-specific config registers.
     fn write_registers_u32(
@@ -196,6 +246,19 @@ pub trait DynVirtioDevice: InspectMut + Send {
 }
 
 impl<T: VirtioDevice> DynVirtioDevice for T {
+    fn config_revision(&self, context: DeviceConfigReadContext) -> ConfigRevision {
+        VirtioDevice::config_revision(self, context)
+    }
+
+    fn read_config<'a>(
+        &'a mut self,
+        offset: u16,
+        dst: &'a mut [u8],
+        context: DeviceConfigReadContext,
+    ) -> Pin<Box<dyn Future<Output = ConfigRevision> + Send + 'a>> {
+        Box::pin(VirtioDevice::read_config(self, offset, dst, context))
+    }
+
     fn traits(&self) -> DeviceTraits {
         VirtioDevice::traits(self)
     }
@@ -209,16 +272,6 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
         offset: u16,
     ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>> {
         Box::pin(VirtioDevice::read_registers_u32(self, offset))
-    }
-
-    fn read_registers_u32_with_context(
-        &mut self,
-        offset: u16,
-        context: DeviceConfigReadContext,
-    ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>> {
-        Box::pin(VirtioDevice::read_registers_u32_with_context(
-            self, offset, context,
-        ))
     }
 
     fn write_registers_u32(

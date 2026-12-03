@@ -59,12 +59,18 @@ pub struct VhostUserDeviceServer {
 
 impl VhostUserDeviceServer {
     /// Create a new server wrapping the given device.
-    pub fn new(device: Box<dyn DynVirtioDevice>) -> Self {
-        Self {
+    ///
+    /// GET_CONFIG cannot return a publication revision to the frontend.
+    pub fn new(device: Box<dyn DynVirtioDevice>) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            device.config_revision(Default::default()).is_fixed(),
+            "vhost-user backend does not support versioned configuration"
+        );
+        Ok(Self {
             device,
             guest_memory: GuestMemory::empty(),
             region_info: Vec::new(),
-        }
+        })
     }
 
     /// Listen on `path` and serve a single client connection.
@@ -733,6 +739,7 @@ mod tests {
         traits: DeviceTraits,
         started_queues: Vec<u16>,
         stopped_queues: Vec<u16>,
+        revision: virtio::ConfigRevision,
     }
 
     impl MockDevice {
@@ -747,6 +754,7 @@ mod tests {
                 },
                 started_queues: Vec::new(),
                 stopped_queues: Vec::new(),
+                revision: virtio::ConfigRevision::FIXED,
             }
         }
     }
@@ -756,6 +764,13 @@ mod tests {
     }
 
     impl VirtioDevice for MockDevice {
+        fn config_revision(
+            &self,
+            _: virtio::device::DeviceConfigReadContext,
+        ) -> virtio::ConfigRevision {
+            self.revision
+        }
+
         fn traits(&self) -> DeviceTraits {
             self.traits.clone()
         }
@@ -789,6 +804,16 @@ mod tests {
             self.started_queues.clear();
             self.stopped_queues.clear();
         }
+    }
+
+    #[test]
+    fn rejects_versioned_config_even_without_notifications() {
+        let mut device = MockDevice::new();
+        device.revision = virtio::ConfigRevision::new(0);
+        let error = VhostUserDeviceServer::new(Box::new(device))
+            .err()
+            .expect("unsupported configuration-change capability must be rejected");
+        assert!(error.to_string().contains("versioned configuration"));
     }
 
     /// Helper: create a Unix socket pair for testing.
@@ -841,7 +866,7 @@ mod tests {
         let backend_polled = PolledSocket::new(&driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
 
-        let server = VhostUserDeviceServer::new(Box::new(MockDevice::new()));
+        let server = VhostUserDeviceServer::new(Box::new(MockDevice::new())).unwrap();
 
         // Frontend side: drive the handshake.
         let frontend_polled = PolledSocket::new(&driver, frontend_stream).unwrap();
@@ -1146,7 +1171,7 @@ mod tests {
         let (frontend_stream, backend_stream) = socket_pair();
         let backend_polled = PolledSocket::new(&driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
-        let server = VhostUserDeviceServer::new(Box::new(device));
+        let server = VhostUserDeviceServer::new(Box::new(device)).unwrap();
 
         let frontend_polled = PolledSocket::new(&driver, frontend_stream).unwrap();
         let frontend = VhostUserSocket::new(frontend_polled);

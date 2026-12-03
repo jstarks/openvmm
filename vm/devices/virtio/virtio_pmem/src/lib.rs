@@ -155,36 +155,31 @@ impl VirtioDevice for Device {
         }
     }
 
-    async fn read_registers_u32(&mut self, offset: u16) -> u32 {
-        self.read_registers_u32_with_context(
-            offset,
-            DeviceConfigReadContext {
-                features: VirtioDeviceFeatures::new(),
-                shared_memory_address: None,
-            },
-        )
-        .await
+    async fn read_registers_u32(&mut self, _offset: u16) -> u32 {
+        // Without a transport mapping there is no address range to report.
+        0
     }
 
-    async fn read_registers_u32_with_context(
+    async fn read_config(
         &mut self,
         offset: u16,
+        dst: &mut [u8],
         context: DeviceConfigReadContext,
-    ) -> u32 {
-        if context.features.device_specific_low() & (1 << VIRTIO_PMEM_F_SHMEM_REGION) != 0 {
-            return 0;
-        }
-
-        let Some(start) = context.shared_memory_address else {
+    ) -> u64 {
+        dst.fill(0);
+        let Some(start) = context.shared_memory_address.filter(|_| {
+            context.features.device_specific_low() & (1 << VIRTIO_PMEM_F_SHMEM_REGION) == 0
+        }) else {
             return 0;
         };
-        match offset {
-            0x00 => start as u32,
-            0x04 => (start >> 32) as u32,
-            0x08 => self.len as u32,
-            0x0c => (self.len as u64 >> 32) as u32,
-            _ => 0,
+        let fields = [start.to_le_bytes(), (self.len as u64).to_le_bytes()];
+        if let Some(bytes) = fields.as_flattened().get(usize::from(offset)..) {
+            let n = dst.len().min(bytes.len());
+            dst[..n].copy_from_slice(&bytes[..n]);
         }
+        // The size is fixed. A BAR is aligned, so bit zero distinguishes a
+        // valid range at GPA zero from the all-zero, unmapped configuration.
+        start | 1
     }
 
     async fn write_registers_u32(&mut self, _offset: u16, _val: u32) {}

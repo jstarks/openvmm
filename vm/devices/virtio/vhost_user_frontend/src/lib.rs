@@ -62,6 +62,7 @@ pub struct VhostUserConfig {
     /// backend and use GET_CONFIG/SET_CONFIG for config reads/writes.
     /// When false, config reads start from zeros (patches still apply)
     /// and writes are dropped.
+    /// This enables synchronous access, not backend-initiated notifications.
     pub use_backend_config: bool,
     /// Per-queue sizes. Length determines the queue count; must be
     /// non-empty.
@@ -1233,7 +1234,7 @@ mod tests {
         let backend_polled = PolledSocket::new(driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
 
-        let server = VhostUserDeviceServer::new(Box::new(MockBackendDevice::new()));
+        let server = VhostUserDeviceServer::new(Box::new(MockBackendDevice::new())).unwrap();
 
         let backend_task = driver.spawn("backend", async move {
             server.serve_connection(backend_socket).await.unwrap();
@@ -1485,7 +1486,7 @@ mod tests {
         let backend_polled = PolledSocket::new(driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
 
-        let server = VhostUserDeviceServer::new(Box::new(device));
+        let server = VhostUserDeviceServer::new(Box::new(device)).unwrap();
 
         let backend_task = driver.spawn("backend", async move {
             server.serve_connection(backend_socket).await.unwrap();
@@ -1663,7 +1664,7 @@ mod tests {
         let backend_polled = PolledSocket::new(&driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
 
-        let server = VhostUserDeviceServer::new(Box::new(MockBackendDevice::new()));
+        let server = VhostUserDeviceServer::new(Box::new(MockBackendDevice::new())).unwrap();
         let backend_task = driver.spawn("backend", async move {
             server.serve_connection(backend_socket).await.unwrap();
         });
@@ -1854,7 +1855,7 @@ mod tests {
         let backend_polled = PolledSocket::new(&driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
 
-        let server = VhostUserDeviceServer::new(Box::new(MockBackendDevice::new()));
+        let server = VhostUserDeviceServer::new(Box::new(MockBackendDevice::new())).unwrap();
         let backend_task = driver.spawn("backend", async move {
             // The backend will see the connection drop when the frontend
             // rejects the queue count. Ignore the serve error.

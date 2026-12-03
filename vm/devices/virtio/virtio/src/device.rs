@@ -29,6 +29,41 @@ pub struct DeviceConfigReadContext {
 /// Devices implement this trait. The blanket impl converts any
 /// `VirtioDevice` into a `DynVirtioDevice` for use behind `Box<dyn>`.
 pub trait VirtioDevice: InspectMut + Send {
+    /// Transfer the device's notification endpoint to its sole adapter.
+    /// A device with dynamic configuration must supply an endpoint, even
+    /// if it only publishes silent updates: not all adapters support them.
+    fn take_config_events(&mut self) -> Option<crate::ConfigEventReceiver> {
+        None
+    }
+
+    /// Read a range from one configuration publication and return its revision.
+    /// Revisions start at zero. An empty range samples the revision only.
+    /// Devices with changing configuration must override the fixed-config default.
+    fn read_config(
+        &mut self,
+        offset: u16,
+        dst: &mut [u8],
+        _context: DeviceConfigReadContext,
+    ) -> impl Future<Output = u64> + Send {
+        async move {
+            let mut address = usize::from(offset);
+            let mut remaining = dst;
+            while !remaining.is_empty() {
+                let start = address & 3;
+                let n = remaining.len().min(4 - start);
+                let Ok(word) = u16::try_from(address & !3) else {
+                    remaining.fill(0);
+                    break;
+                };
+                let bytes = self.read_registers_u32(word).await.to_le_bytes();
+                remaining[..n].copy_from_slice(&bytes[start..start + n]);
+                remaining = &mut remaining[n..];
+                address += n;
+            }
+            0
+        }
+    }
+
     /// Device identity and capabilities.
     fn traits(&self) -> DeviceTraits;
 
@@ -54,17 +89,6 @@ pub trait VirtioDevice: InspectMut + Send {
 
     /// Read device-specific config registers.
     fn read_registers_u32(&mut self, offset: u16) -> impl Future<Output = u32> + Send;
-
-    /// Read config registers that depend on current transport state.
-    ///
-    /// Defaults to [`Self::read_registers_u32`] for transport-independent config.
-    fn read_registers_u32_with_context(
-        &mut self,
-        offset: u16,
-        _context: DeviceConfigReadContext,
-    ) -> impl Future<Output = u32> + Send {
-        self.read_registers_u32(offset)
-    }
 
     /// Write device-specific config registers.
     fn write_registers_u32(&mut self, offset: u16, val: u32) -> impl Future<Output = ()> + Send;
@@ -131,6 +155,8 @@ pub trait VirtioDevice: InspectMut + Send {
     /// fail with `SaveError::NotSupported`. Devices with host-side session
     /// state that cannot be serialized (e.g., virtio-9p, virtiofs) should
     /// leave this as `false`.
+    /// A device opting in must quiesce config producers for the stopped
+    /// snapshot and restore its guest-visible data before resuming.
     fn supports_save_restore(&self) -> bool {
         false
     }
@@ -143,6 +169,15 @@ pub trait VirtioDevice: InspectMut + Send {
 ///
 /// The device task, backend server, and resolver hold `Box<dyn DynVirtioDevice>`.
 pub trait DynVirtioDevice: InspectMut + Send {
+    fn take_config_events(&mut self) -> Option<crate::ConfigEventReceiver>;
+
+    fn read_config<'a>(
+        &'a mut self,
+        offset: u16,
+        dst: &'a mut [u8],
+        context: DeviceConfigReadContext,
+    ) -> Pin<Box<dyn Future<Output = u64> + Send + 'a>>;
+
     /// Device identity and capabilities.
     fn traits(&self) -> DeviceTraits;
 
@@ -152,13 +187,6 @@ pub trait DynVirtioDevice: InspectMut + Send {
     /// Read device-specific config registers.
     fn read_registers_u32(&mut self, offset: u16)
     -> Pin<Box<dyn Future<Output = u32> + Send + '_>>;
-
-    /// Read config registers with current transport state.
-    fn read_registers_u32_with_context(
-        &mut self,
-        offset: u16,
-        context: DeviceConfigReadContext,
-    ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>>;
 
     /// Write device-specific config registers.
     fn write_registers_u32(
@@ -196,6 +224,19 @@ pub trait DynVirtioDevice: InspectMut + Send {
 }
 
 impl<T: VirtioDevice> DynVirtioDevice for T {
+    fn take_config_events(&mut self) -> Option<crate::ConfigEventReceiver> {
+        VirtioDevice::take_config_events(self)
+    }
+
+    fn read_config<'a>(
+        &'a mut self,
+        offset: u16,
+        dst: &'a mut [u8],
+        context: DeviceConfigReadContext,
+    ) -> Pin<Box<dyn Future<Output = u64> + Send + 'a>> {
+        Box::pin(VirtioDevice::read_config(self, offset, dst, context))
+    }
+
     fn traits(&self) -> DeviceTraits {
         VirtioDevice::traits(self)
     }
@@ -209,16 +250,6 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
         offset: u16,
     ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>> {
         Box::pin(VirtioDevice::read_registers_u32(self, offset))
-    }
-
-    fn read_registers_u32_with_context(
-        &mut self,
-        offset: u16,
-        context: DeviceConfigReadContext,
-    ) -> Pin<Box<dyn Future<Output = u32> + Send + '_>> {
-        Box::pin(VirtioDevice::read_registers_u32_with_context(
-            self, offset, context,
-        ))
     }
 
     fn write_registers_u32(

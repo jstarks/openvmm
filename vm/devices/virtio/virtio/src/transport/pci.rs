@@ -13,7 +13,6 @@ use super::task::defer_config_read;
 use super::task::defer_config_write;
 use crate::DynVirtioDevice;
 use crate::MAX_QUEUE_SIZE;
-use crate::device::DeviceConfigReadContext;
 use crate::spec::VirtioDeviceType;
 use crate::spec::pci::VIRTIO_PCI_COMMON_CFG_SIZE;
 use crate::spec::pci::VIRTIO_PCI_DEVICE_ID_BASE;
@@ -157,6 +156,10 @@ struct PciTransport {
 }
 
 impl TransportOps for PciTransport {
+    fn shared_memory_address(&self) -> Option<u64> {
+        self.config_space.bar_address(4)
+    }
+
     fn create_queue_interrupt(&mut self, _idx: usize, msix_vector: u16) -> Interrupt {
         match &self.interrupt_kind {
             InterruptKind::Msix(msix) if let Some(interrupt) = msix.interrupt(msix_vector) => {
@@ -423,8 +426,8 @@ impl VirtioPciDevice {
             }
             VirtioPciCommonCfg::DEVICE_STATUS => {
                 self.core.queue_select << 16
-                    | self.core.config_generation << 8
-                    | self.core.device_status.as_u32()
+                    | (self.core.config_generation() & 0xff) << 8
+                    | self.core.status().as_u32()
             }
             VirtioPciCommonCfg::QUEUE_SIZE => {
                 let size = self
@@ -488,13 +491,6 @@ impl VirtioPciDevice {
                 tracelimit::warn_ratelimited!(offset, "unknown bar read");
                 0xffffffff
             }
-        }
-    }
-
-    fn config_read_context(&self) -> DeviceConfigReadContext {
-        DeviceConfigReadContext {
-            features: self.core.driver_feature,
-            shared_memory_address: self.pci.config_space.bar_address(4),
         }
     }
 
@@ -698,8 +694,8 @@ impl VirtioPciDevice {
             return defer_config_read(
                 &self.core.device_sender,
                 dev_offset,
-                len as u8,
-                self.config_read_context(),
+                len,
+                self.core.config_read_context(&self.pci),
                 ConfigReadCompletion::LeftAlignedDword,
             );
         }
@@ -1044,8 +1040,8 @@ impl MmioIntercept for VirtioPciDevice {
             return defer_config_read(
                 &self.core.device_sender,
                 offset - BAR0_DEVICE_CFG_OFFSET,
-                data.len() as u8,
-                self.config_read_context(),
+                data.len(),
+                self.core.config_read_context(&self.pci),
                 ConfigReadCompletion::Exact,
             );
         }

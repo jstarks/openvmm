@@ -122,7 +122,7 @@ mod linux {
                         .await
                         .context("failed to resolve virtio-blk device")?;
 
-                    VhostUserDeviceServer::new(resolved.0)
+                    VhostUserDeviceServer::new(resolved.0)?
                 }
             };
 

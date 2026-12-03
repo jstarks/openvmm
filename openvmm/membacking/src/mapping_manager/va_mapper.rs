@@ -68,12 +68,12 @@ use guestmem::GuestMemoryErrorKind;
 use guestmem::GuestMemorySharing;
 use guestmem::PageFaultAction;
 use guestmem::PageFaultError;
+use guestmem::WriteTracker;
 use guestmem::cached::AccessScope;
 use guestmem::cached::CacheBacking;
 use guestmem::cached::CacheInvalidation;
 use guestmem::cached::CacheMapping;
 use guestmem::cached::CachePermissions;
-use guestmem::WriteTracker;
 use inspect::Inspect;
 use inspect_counters::SharedCounter;
 use memory_range::MemoryRange;
@@ -1479,6 +1479,7 @@ mod tests {
         let mapper = Arc::new(VaMapper {
             inner: Arc::new(MapperInner {
                 mapping,
+                write_tracker: None,
                 waiters: Mutex::new(Some(Vec::new())),
                 mappings: mapping_state::MappingState::default(),
                 eager: AtomicBool::new(true),

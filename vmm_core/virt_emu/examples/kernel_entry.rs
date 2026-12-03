@@ -146,18 +146,22 @@ mod native {
 
     struct IoApicRoutes {
         partition: Arc<EmuPartition>,
-        routes: Mutex<[Option<virt::irqcon::MsiRequest>; 24]>,
+        routes: Mutex<[Option<vmcore::apic::ApicInterrupt>; 24]>,
         events: Arc<DeviceEvents>,
     }
     impl chipset_resources::ioapic::IoApicRouting for IoApicRoutes {
         fn set_route(&self, irq: u8, request: Option<(u64, u32)>) {
-            self.routes.lock()[usize::from(irq)] =
-                request.map(|(address, data)| virt::irqcon::MsiRequest { address, data });
+            self.routes.lock()[usize::from(irq)] = request
+                .and_then(|(address, data)| vmcore::msi::MsiMessage { address, data }.decode_x86());
         }
         fn assert(&self, irq: u8) {
             let request = self.routes.lock()[usize::from(irq)];
             match request {
-                Some(request) => self.partition.request_msi(Vtl::Vtl0, request),
+                Some(request) => virt::X86Partition::request_apic_interrupt(
+                    self.partition.as_ref(),
+                    Vtl::Vtl0,
+                    request,
+                ),
                 None => {
                     self.events.fail(Box::new(std::io::Error::other(
                         "IOAPIC asserted an unconfigured route",

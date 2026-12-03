@@ -189,12 +189,10 @@ impl Control {
         }
     }
 
-    fn request_apic_msi(&self, request: virt::irqcon::MsiRequest) {
-        let (address, data) = request.as_x86();
+    fn request_apic_interrupt(&self, request: vmcore::apic::ApicInterrupt) {
         if !self.has_apic
-            || request.address >> 20 != 0xfee
-            || data.delivery_mode() > 1
-            || (data.delivery_mode() == 1 && self.vps.len() != 1)
+            || request.delivery_mode.0 > 1
+            || (request.delivery_mode.0 == 1 && self.vps.len() != 1)
         {
             self.unsupported();
             return;
@@ -204,10 +202,10 @@ impl Control {
                 .routing
                 .post_msi(
                     &vp.remote,
-                    address.virt_destination().into(),
-                    address.destination_mode_logical(),
-                    data.vector(),
-                    data.trigger_mode_level(),
+                    request.destination,
+                    request.logical,
+                    request.vector,
+                    request.level_triggered,
                 )
                 .is_err()
             {
@@ -218,9 +216,9 @@ impl Control {
     }
 }
 
-impl pci_core::msi::SignalMsi for Control {
-    fn signal_msi(&self, _devid: Option<u32>, address: u64, data: u32) {
-        self.request_apic_msi(virt::irqcon::MsiRequest { address, data });
+impl vmcore::apic::SignalApicInterrupt for Control {
+    fn signal_apic_interrupt(&self, interrupt: vmcore::apic::ApicInterrupt) {
+        self.request_apic_interrupt(interrupt);
     }
 }
 
@@ -881,16 +879,27 @@ impl virt::PartitionMemoryMapper for EmuPartition {
 }
 
 impl virt::irqcon::IoApicRouting for Control {
-    fn set_irq_route(&self, irq: u8, request: Option<virt::irqcon::MsiRequest>) {
+    fn set_irq_route(&self, irq: u8, request: Option<vmcore::apic::ApicInterrupt>) {
         self.irq_routes.set_irq_route(irq, request);
     }
     fn assert_irq(&self, irq: u8) {
         self.irq_routes
-            .assert_irq(irq, |request| self.request_apic_msi(request));
+            .assert_irq(irq, |request| self.request_apic_interrupt(request));
     }
 }
 
 impl virt::X86Partition for EmuPartition {
+    fn request_apic_interrupt(&self, vtl: Vtl, request: vmcore::apic::ApicInterrupt) {
+        if vtl == Vtl::Vtl0 {
+            self.control.request_apic_interrupt(request);
+        } else {
+            self.control.unsupported();
+        }
+    }
+    fn as_signal_apic(&self, vtl: Vtl) -> Arc<dyn vmcore::apic::SignalApicInterrupt> {
+        assert_eq!(vtl, Vtl::Vtl0);
+        self.control.clone()
+    }
     fn ioapic_routing(&self) -> Arc<dyn virt::irqcon::IoApicRouting> {
         self.control.clone()
     }
@@ -923,17 +932,6 @@ impl Partition for EmuPartition {
     }
     fn supports_reset(&self) -> Option<&dyn virt::ResetPartition<Error = Error>> {
         None
-    }
-    fn request_msi(&self, vtl: Vtl, request: virt::irqcon::MsiRequest) {
-        if vtl == Vtl::Vtl0 {
-            self.control.request_apic_msi(request);
-        } else {
-            self.control.unsupported();
-        }
-    }
-    fn as_signal_msi(&self, vtl: Vtl) -> Option<Arc<dyn pci_core::msi::SignalMsi>> {
-        (vtl == Vtl::Vtl0 && self.control.has_apic)
-            .then(|| self.control.clone() as Arc<dyn pci_core::msi::SignalMsi>)
     }
     fn caps(&self) -> &PartitionCapabilities {
         &self.caps

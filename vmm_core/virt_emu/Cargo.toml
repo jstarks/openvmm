@@ -34,7 +34,6 @@ strudel-snp-firmware.workspace = true
 psp.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-pci_core.workspace = true
 pci_resources.workspace = true
 iommu_common.workspace = true
 chipset_device.workspace = true

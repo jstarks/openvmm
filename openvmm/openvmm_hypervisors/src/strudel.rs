@@ -30,6 +30,10 @@ impl HypervisorProbe for StrudelProbe {
             [("snp_bootstrap", "true")] => (true, true),
             _ => anyhow::bail!("unsupported strudel parameters: {params:?}"),
         };
-        Ok(StrudelHandle { sev_probe, snp_bootstrap }.into_resource())
+        Ok(StrudelHandle {
+            sev_probe,
+            snp_bootstrap,
+        }
+        .into_resource())
     }
 }

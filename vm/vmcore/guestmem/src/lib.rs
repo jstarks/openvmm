@@ -1459,10 +1459,18 @@ impl MemoryRegion {
             let bitmap_start = bitmap_info.map_or(0, |bi| bi.bit_offset);
             (bitmaps, bitmap_start)
         };
+        let write_tracker = imp.write_tracker();
+        // Cached pointer writes bypass observation, so tracked regions must
+        // use the ordinary GuestMemory access paths.
+        let cache = if write_tracker.is_none() {
+            imp.cache_backing()
+        } else {
+            None
+        };
         Self {
-            write_tracker: imp.write_tracker(),
+            write_tracker,
             mapping: imp.mapping().map(SendPtrU8),
-            cache: imp.cache_backing(),
+            cache,
             #[cfg(feature = "bitmap")]
             bitmaps,
             #[cfg(feature = "bitmap")]

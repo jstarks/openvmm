@@ -121,7 +121,7 @@ pub unsafe fn try_atomic(
     };
 
     macro_rules! execute {
-        ($instruction:expr) => {{
+        ($instruction:expr, $width:literal) => {{
             let mut value = source;
             let native_flags: u64;
             let result: i32;
@@ -136,7 +136,8 @@ pub unsafe fn try_atomic(
                     "3:",
                     "pushfq",
                     "pop {native_flags}",
-                    recovery_descriptor!("2b", "3b", "."),
+                    recovery_descriptor!("2b", "3b", ".", "{dest}", "-", 0, "{width}", 2, "-"),
+                    width = const $width,
                     dest = in(reg) dest,
                     value = inout(reg) value,
                     carry = in(reg) flags,
@@ -157,10 +158,10 @@ pub unsafe fn try_atomic(
     macro_rules! binary {
         ($opcode:literal) => {
             match width {
-                1 => execute!(concat!($opcode, " byte ptr [{dest}], {value:l}")),
-                2 => execute!(concat!($opcode, " word ptr [{dest}], {value:x}")),
-                4 => execute!(concat!($opcode, " dword ptr [{dest}], {value:e}")),
-                8 => execute!(concat!($opcode, " qword ptr [{dest}], {value:r}")),
+                1 => execute!(concat!($opcode, " byte ptr [{dest}], {value:l}"), 1),
+                2 => execute!(concat!($opcode, " word ptr [{dest}], {value:x}"), 2),
+                4 => execute!(concat!($opcode, " dword ptr [{dest}], {value:e}"), 4),
+                8 => execute!(concat!($opcode, " qword ptr [{dest}], {value:r}"), 8),
                 _ => return Err(AtomicError::InvalidWidth(width)),
             }
         };
@@ -168,10 +169,10 @@ pub unsafe fn try_atomic(
     macro_rules! unary {
         ($opcode:literal) => {
             match width {
-                1 => execute!(concat!($opcode, " byte ptr [{dest}] /* {value} */")),
-                2 => execute!(concat!($opcode, " word ptr [{dest}] /* {value} */")),
-                4 => execute!(concat!($opcode, " dword ptr [{dest}] /* {value} */")),
-                8 => execute!(concat!($opcode, " qword ptr [{dest}] /* {value} */")),
+                1 => execute!(concat!($opcode, " byte ptr [{dest}] /* {value} */"), 1),
+                2 => execute!(concat!($opcode, " word ptr [{dest}] /* {value} */"), 2),
+                4 => execute!(concat!($opcode, " dword ptr [{dest}] /* {value} */"), 4),
+                8 => execute!(concat!($opcode, " qword ptr [{dest}] /* {value} */"), 8),
                 _ => return Err(AtomicError::InvalidWidth(width)),
             }
         };
@@ -179,9 +180,9 @@ pub unsafe fn try_atomic(
     macro_rules! bit {
         ($opcode:literal) => {
             match width {
-                2 => execute!(concat!($opcode, " word ptr [{dest}], {value:x}")),
-                4 => execute!(concat!($opcode, " dword ptr [{dest}], {value:e}")),
-                8 => execute!(concat!($opcode, " qword ptr [{dest}], {value:r}")),
+                2 => execute!(concat!($opcode, " word ptr [{dest}], {value:x}"), 2),
+                4 => execute!(concat!($opcode, " dword ptr [{dest}], {value:e}"), 4),
+                8 => execute!(concat!($opcode, " qword ptr [{dest}], {value:r}"), 8),
                 _ => return Err(AtomicError::ByteBitOperation),
             }
         };

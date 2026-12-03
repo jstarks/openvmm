@@ -21,6 +21,7 @@ use virt::vp::AccessVpState;
 use virt::{
     BindProcessor, Hypervisor, Partition, PartitionConfig, Processor, ProtoPartition,
     ProtoPartitionConfig, ProtoPartitionIsolation, StopVpSource, VpHaltReason, VpIndex,
+    X86Partition,
 };
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::TopologyBuilder;
@@ -176,8 +177,12 @@ impl chipset_resources::ioapic::IoApicRouting for TestIoApicRoutes {
     fn assert(&self, irq: u8) {
         let (address, data) = self.routes.lock()[usize::from(irq)]
             .expect("IOAPIC must publish a route before assertion");
-        self.partition
-            .request_msi(Vtl::Vtl0, virt::irqcon::MsiRequest { address, data });
+        self.partition.request_apic_interrupt(
+            Vtl::Vtl0,
+            vmcore::msi::MsiMessage { address, data }
+                .decode_x86()
+                .unwrap(),
+        );
     }
 }
 
@@ -3076,11 +3081,9 @@ async fn check_block_on_vp_kick(driver: &DefaultDriver, guest: KickedGuest) {
         std::thread::yield_now();
     }
     if apic {
-        assert!(partition.as_signal_msi(Vtl::Vtl1).is_none());
-        partition
-            .as_signal_msi(Vtl::Vtl0)
-            .unwrap()
-            .signal_msi(Some(0x100), 0xfee0_0000, 64);
+        partition.as_signal_apic(Vtl::Vtl0).signal_apic_interrupt(
+            vmcore::apic::ApicInterrupt::new(virt::irqcon::DeliveryMode::FIXED, 0, 64),
+        );
         while memory.read_plain::<u8>(DEST).unwrap() != 0x55 || !partition.is_waiting_for_test() {
             assert!(
                 !worker.is_finished() && start.elapsed() < TIMEOUT,

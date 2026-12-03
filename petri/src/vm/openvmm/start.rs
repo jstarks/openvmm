@@ -198,9 +198,10 @@ impl PetriVmConfigOpenVmm {
             );
         }
 
-        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory, saved_state, hypervisor)
-            .await
-            .context("failed to launch vm worker")?;
+        let (worker, halt_notif) =
+            Worker::launch(&host, config, shared_memory, saved_state, hypervisor)
+                .await
+                .context("failed to launch vm worker")?;
 
         let worker = Arc::new(worker);
 

@@ -46,6 +46,10 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Observed<T> {
         Some(self.tracker.clone())
     }
 
+    fn cache_backing(&self) -> Option<crate::cached::CacheBacking> {
+        self.backing.cache_backing()
+    }
+
     fn page_fault(&self, address: u64, len: usize, write: bool, bitmap: bool) -> PageFaultAction {
         self.backing.page_fault(address, len, write, bitmap)
     }
@@ -101,6 +105,27 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Observed<T> {
     fn sharing(&self) -> Option<crate::GuestMemorySharing> {
         panic!("observed views must not expose backing sharing handles")
     }
+}
+
+#[test]
+fn cached_views_preserve_write_observation() {
+    let recorder = Arc::new(Recorder::default());
+    let gm = GuestMemory::new(
+        "observed-cache",
+        Observed {
+            backing: AlignedHeapMemory::new(4096),
+            tracker: WriteTracker::new(recorder.clone()),
+        },
+    );
+    let subrange = gm.subrange(64, 32, true).unwrap();
+    let mut cache = gm.cache_range(64, 32);
+    let mut alias = subrange.cache_range(0, 32);
+    crate::cached::with_access(|scope| {
+        cache.access(scope).write_plain(0, &42u64).unwrap();
+        alias.access(scope).write_at(8, &[1, 2]).unwrap();
+        assert_eq!(alias.access(scope).read_plain::<u64>(0).unwrap(), 42);
+    });
+    assert_eq!(*recorder.0.lock(), [64..72, 72..74]);
 }
 
 #[test]

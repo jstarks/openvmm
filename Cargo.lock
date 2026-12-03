@@ -4086,7 +4086,6 @@ dependencies = [
  "petri",
  "petri_artifacts_common",
  "pipette_client",
- "powershell_builder",
  "serde",
  "signal-hook",
  "tempfile",
@@ -8688,7 +8687,7 @@ dependencies = [
 name = "strudel-snp-firmware"
 version = "0.1.0"
 dependencies = [
- "sha2 0.11.0",
+ "sha2",
  "strudel-core",
 ]
 
@@ -10377,14 +10376,13 @@ dependencies = [
  "missing_dev",
  "pal_async",
  "parking_lot",
- "pci_core",
  "pci_resources",
  "psp",
  "serde_json",
  "serial_16550",
  "serial_16550_resources",
  "serial_core",
- "sha2 0.11.0",
+ "sha2",
  "smallvec",
  "sparse_mmap",
  "state_unit",

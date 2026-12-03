@@ -74,14 +74,7 @@ impl MappingManager {
         minimum_va_alignment: Option<usize>,
         config: MappingManagerConfig,
     ) -> Result<(Self, Arc<VaMapper>), VaMapperError> {
-        Self::new_with_write_tracker(
-            spawn,
-            max_addr,
-            minimum_va_alignment,
-            config,
-            None,
-        )
-        .await
+        Self::new_with_write_tracker(spawn, max_addr, minimum_va_alignment, config, None).await
     }
 
     /// Installs observation before the primary mapper can receive mappings.
@@ -1033,7 +1026,10 @@ mod tests {
             &spawn,
             0x10000,
             None,
-            false,
+            MappingManagerConfig {
+                supports_memory_fault_resolution: false,
+                supports_locking: true,
+            },
             Some(WriteTracker::new(Arc::new(Observer))),
         )
         .await
@@ -1088,7 +1084,10 @@ mod tests {
             &spawn,
             range.end(),
             None,
-            false,
+            MappingManagerConfig {
+                supports_memory_fault_resolution: false,
+                supports_locking: true,
+            },
             Some(WriteTracker::new(observer.clone())),
         )
         .await
@@ -1250,6 +1249,7 @@ mod tests {
                     role: MapperRole::Secondary,
                     supports_locking: true,
                 },
+                None,
             )
         };
         let _first = new_lazy_mapper().await.unwrap();
@@ -2128,6 +2128,7 @@ mod tests {
                     role: MapperRole::Secondary,
                     supports_locking: true,
                 },
+                None,
             ));
             done_send.send(result.is_err()).unwrap();
         });
@@ -2255,6 +2256,7 @@ mod tests {
             minimum_va_alignment: None,
             fault_send,
             supports_locking: true,
+            observed: false,
         };
         client.add_mapping(test_mapping(0, true)).await.unwrap();
         let mapper = client.new_mapper(true).await.unwrap();

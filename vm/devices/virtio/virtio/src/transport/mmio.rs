@@ -190,7 +190,7 @@ impl VirtioMmioDevice {
             VirtioMmioRegister::QUEUE_NOTIFY => 0,
             VirtioMmioRegister::INTERRUPT_STATUS => self.mmio.interrupt_state.lock().status,
             VirtioMmioRegister::INTERRUPT_ACK => 0,
-            VirtioMmioRegister::STATUS => self.core.device_status.as_u32(),
+            VirtioMmioRegister::STATUS => self.core.status().as_u32(),
             VirtioMmioRegister::QUEUE_DESC_LOW => self
                 .core
                 .queues
@@ -221,7 +221,7 @@ impl VirtioMmioDevice {
                 .queues
                 .get(queue_select)
                 .map_or(0, |qd| (qd.params.used_addr >> 32) as u32),
-            VirtioMmioRegister::CONFIG_GENERATION => self.core.config_generation,
+            VirtioMmioRegister::CONFIG_GENERATION => self.core.config_generation(),
             _ => 0xffffffff,
         }
     }

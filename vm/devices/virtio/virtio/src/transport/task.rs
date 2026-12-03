@@ -8,6 +8,7 @@
 //! The transports become thin MMIO/PCI forwarders that send RPCs to
 //! the task.
 
+use crate::ConfigChangeNotifier;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
 use crate::queue::QueueState;
@@ -257,6 +258,7 @@ impl DeviceTask {
 pub async fn run_device_task(
     device: Box<dyn DynVirtioDevice>,
     mut recv: mesh::Receiver<DeviceCommand>,
+    config_change: ConfigChangeNotifier,
 ) {
     let mut task = DeviceTask {
         max_queues: device.traits().max_queues,
@@ -297,6 +299,9 @@ pub async fn run_device_task(
                 completion,
                 deferred,
             } => {
+                // Rearm before sampling data so updates racing an asynchronous
+                // read cannot be mistaken for already-observed changes.
+                config_change.observe_config_read();
                 let start_word = offset & !3;
                 let end = offset as usize + len as usize;
                 let mut buf = [0u8; 12];

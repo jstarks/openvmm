@@ -573,7 +573,7 @@ impl VirtioTestGuest {
         }
         dev.write_u32(112, VIRTIO_DRIVER_OK);
         yield_and_poll_device(dev).await;
-        assert_eq!(dev.read_u32(0xfc), 1);
+        assert_eq!(dev.read_u32(0xfc), 0);
         assert_eq!(
             dev.read_u32(96) & 0x2,
             0,
@@ -707,7 +707,7 @@ impl VirtioTestGuest {
             .write_u32(20, (current & !0xff) | VIRTIO_DRIVER_OK);
         yield_and_poll_device(&mut dev.pci_device).await;
         let config_generation = (dev.pci_device.read_u32(20) >> 8) & 0xff;
-        assert_eq!(config_generation, 1);
+        assert_eq!(config_generation, 0);
         assert_eq!(
             dev.pci_device.read_u32(60) & 0x2,
             0,
@@ -1296,6 +1296,8 @@ impl AsyncRun<TestQueueState> for TestQueueWorker {
 struct VirtioPciTestDevice {
     pci_device: VirtioPciDevice,
     test_intc: Arc<TestPciInterruptController>,
+    config_notifier: Arc<Mutex<Option<crate::ConfigChangeNotifier>>>,
+    config_value: Arc<Mutex<Option<u64>>>,
 }
 
 type TestDeviceQueueWorkFn =
@@ -1342,6 +1344,9 @@ struct TestDevice {
     queue_work: Option<TestDeviceQueueWorkFn>,
     driver: vmcore::vm_task::VmTaskDriver,
     workers: Vec<TaskControl<TestDeviceTask, TestDeviceQueue>>,
+    config_notifier: Arc<Mutex<Option<crate::ConfigChangeNotifier>>>,
+    config_value: Arc<Mutex<Option<u64>>>,
+    config_read_pause: Option<mesh::Sender<mesh::rpc::Rpc<(), ()>>>,
 }
 
 impl TestDevice {
@@ -1355,16 +1360,35 @@ impl TestDevice {
             queue_work,
             driver: driver_source.simple(),
             workers: Vec::new(),
+            config_notifier: Arc::new(Mutex::new(None)),
+            config_value: Arc::new(Mutex::new(None)),
+            config_read_pause: None,
         }
     }
 }
 
 impl VirtioDevice for TestDevice {
+    fn set_config_change_notifier(&mut self, notifier: crate::ConfigChangeNotifier) {
+        *self.config_notifier.lock() = Some(notifier);
+    }
+
     fn traits(&self) -> DeviceTraits {
         self.traits.clone()
     }
 
     async fn read_registers_u32(&mut self, offset: u16) -> u32 {
+        let value = *self.config_value.lock();
+        if let Some(value) = value {
+            if let Some(pause) = self.config_read_pause.take() {
+                use mesh::rpc::RpcSend;
+                pause.call(|rpc| rpc, ()).await.unwrap();
+            }
+            return match offset {
+                0 => value as u32,
+                4 => (value >> 32) as u32,
+                _ => 0,
+            };
+        }
         // Return a recognizable, offset-encoded value: the byte at
         // device-config offset `N` reads back as `N`. This lets tests verify
         // the positioning of device-config accesses routed through this task.
@@ -1498,20 +1522,23 @@ impl VirtioPciTestDevice {
         let msi_conn = MsiConnection::new();
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
 
+        let backend = TestDevice::new(
+            &driver_source,
+            DeviceTraits {
+                device_id: VirtioDeviceType::CONSOLE,
+                device_features: VirtioDeviceFeatures::new()
+                    .with_bank(0, 2 | VIRTIO_F_RING_INDIRECT_DESC | VIRTIO_F_RING_EVENT_IDX)
+                    .with_bank(1, VIRTIO_F_RING_PACKED),
+                max_queues: num_queues,
+                device_register_length,
+                ..Default::default()
+            },
+            queue_work,
+        );
+        let config_notifier = backend.config_notifier.clone();
+        let config_value = backend.config_value.clone();
         let dev = VirtioPciDevice::new(
-            Box::new(TestDevice::new(
-                &driver_source,
-                DeviceTraits {
-                    device_id: VirtioDeviceType::CONSOLE,
-                    device_features: VirtioDeviceFeatures::new()
-                        .with_bank(0, 2 | VIRTIO_F_RING_INDIRECT_DESC | VIRTIO_F_RING_EVENT_IDX)
-                        .with_bank(1, VIRTIO_F_RING_PACKED),
-                    max_queues: num_queues,
-                    device_register_length,
-                    ..Default::default()
-                },
-                queue_work,
-            )),
+            Box::new(backend),
             driver,
             mem.clone(),
             PciInterruptModel::Msix(&msi_conn.target()),
@@ -1527,6 +1554,8 @@ impl VirtioPciTestDevice {
         Self {
             pci_device: dev,
             test_intc,
+            config_notifier,
+            config_value,
         }
     }
 
@@ -1541,6 +1570,255 @@ impl VirtioPciTestDevice {
             .mmio_write(address, &value.to_ne_bytes())
             .unwrap();
     }
+}
+
+async fn read_config_u32(device: &mut impl MmioIntercept, address: u64) -> u32 {
+    let mut bytes = [0; 4];
+    match device.mmio_read(address, &mut bytes) {
+        IoResult::Defer(token) => token.read_future(&mut bytes).await.unwrap(),
+        result => panic!("expected deferred configuration read, got {result:?}"),
+    }
+    u32::from_le_bytes(bytes)
+}
+
+#[async_test]
+async fn config_generation_tracks_updates_during_async_reads(driver: DefaultDriver) {
+    use futures::StreamExt;
+
+    let test_mem = VirtioTestMemoryAccess::new();
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+    let mut backend = TestDevice::new(
+        &source,
+        DeviceTraits {
+            device_id: VirtioDeviceType::CONSOLE,
+            max_queues: 1,
+            device_register_length: 8,
+            ..Default::default()
+        },
+        None,
+    );
+    let (pause, mut paused) = mesh::channel();
+    backend.config_read_pause = Some(pause);
+    let config_value = backend.config_value.clone();
+    let notifier = backend.config_notifier.clone();
+    let mut device = VirtioMmioDevice::new(
+        Box::new(backend),
+        &source.simple(),
+        GuestMemory::new("config-read-race", test_mem),
+        LineInterrupt::detached(),
+        None,
+        0,
+        1,
+    )
+    .unwrap();
+    let notifier = notifier.lock().clone().unwrap();
+    {
+        let mut value = config_value.lock();
+        *value = Some(0x0000_0001_ffff_ffff);
+        notifier.notify();
+    }
+    let before = device.read_u32(0xfc);
+    let ((low, high), ()) = futures::future::join(
+        async {
+            let low = read_config_u32(&mut device, 0x100).await;
+            let high = read_config_u32(&mut device, 0x104).await;
+            (low, high)
+        },
+        async {
+            let completion = paused.next().await.unwrap();
+            {
+                let mut value = config_value.lock();
+                *value = Some(0x0000_0002_0000_0000);
+                notifier.notify();
+            }
+            completion.complete(());
+        },
+    )
+    .await;
+    assert_eq!(low, u32::MAX);
+    assert_eq!(high, 2);
+    assert_ne!(
+        device.read_u32(0xfc),
+        before,
+        "an update after sampling a deferred read must invalidate the snapshot"
+    );
+    let before = device.read_u32(0xfc);
+    assert_eq!(read_config_u32(&mut device, 0x100).await, 0);
+    assert_eq!(read_config_u32(&mut device, 0x104).await, 2);
+    assert_eq!(device.read_u32(0xfc), before);
+    assert_eq!(device.read_u32(96), 0);
+}
+
+#[async_test]
+async fn mmio_device_config_notifications_survive_stop_and_reset(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    let memory = GuestMemory::new("config-notify", test_mem.clone());
+    let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
+    let backend = TestDevice::new(
+        &source,
+        DeviceTraits {
+            device_id: VirtioDeviceType::CONSOLE,
+            max_queues: 1,
+            device_register_length: 8,
+            ..Default::default()
+        },
+        None,
+    );
+    let notifier = backend.config_notifier.clone();
+    let config_value = backend.config_value.clone();
+    let mut device = VirtioMmioDevice::new(
+        Box::new(backend),
+        &source.simple(),
+        memory,
+        LineInterrupt::detached(),
+        None,
+        0,
+        1,
+    )
+    .unwrap();
+    let notifier = notifier.lock().clone().unwrap();
+    assert_eq!(device.read_u32(0xfc), 0);
+    yield_and_poll_device(&mut device).await;
+    assert_eq!(device.read_u32(0xfc), 0);
+    assert_eq!(device.read_u32(96), 0);
+    notifier.request_reset();
+    assert_eq!(device.read_u32(112), _VIRTIO_DEVICE_NEEDS_RESET);
+    assert_eq!(device.read_u32(0xfc), 0);
+    device.write_u32(112, 0);
+    assert_eq!(device.read_u32(112), 0);
+    let guest = VirtioTestGuest::new_split(&driver, &test_mem, 1, 4, false);
+    guest
+        .setup_chipset_device(&mut device, guest.queue_features())
+        .await;
+    *config_value.lock() = Some(0x0000_0001_ffff_ffff);
+    let before = device.read_u32(0xfc);
+    assert_eq!(read_config_u32(&mut device, 0x100).await, u32::MAX);
+    {
+        let mut value = config_value.lock();
+        for low in 0..256 {
+            *value = Some(0x0000_0002_0000_0000 | low);
+            notifier.notify();
+        }
+    }
+    assert_eq!(read_config_u32(&mut device, 0x104).await, 2);
+    assert_eq!(device.read_u32(0xfc), before + 1);
+    assert_eq!(device.read_u32(96), 0);
+    let before = device.read_u32(0xfc);
+    assert_eq!(read_config_u32(&mut device, 0x100).await, 255);
+    assert_eq!(read_config_u32(&mut device, 0x104).await, 2);
+    assert_eq!(device.read_u32(0xfc), before);
+    yield_and_poll_device(&mut device).await;
+    assert_eq!(device.read_u32(0xfc), 1);
+    assert_eq!(device.read_u32(96) & 2, 2);
+    device.write_u32(100, 2);
+    device.stop().await;
+    {
+        let mut value = config_value.lock();
+        *value = Some(0x0000_0003_0000_0000);
+        notifier.notify();
+    }
+    assert_eq!(device.read_u32(0xfc), 2);
+    yield_and_poll_device(&mut device).await;
+    assert_eq!(device.read_u32(0xfc), 2);
+    assert_eq!(device.read_u32(96) & 2, 2);
+    device.reset().await;
+    assert_eq!(device.read_u32(0xfc), 2);
+    assert_eq!(device.read_u32(96), 0);
+    assert_eq!(read_config_u32(&mut device, 0x104).await, 3);
+    {
+        let mut value = config_value.lock();
+        *value = Some(0x0000_0004_0000_0000);
+        notifier.notify();
+    }
+    yield_and_poll_device(&mut device).await;
+    assert_eq!(device.read_u32(0xfc), 3);
+    assert_eq!(device.read_u32(96), 0);
+}
+
+#[async_test]
+async fn pci_device_config_notifications_update_generation_and_interrupt(driver: DefaultDriver) {
+    const CONFIG_BASE: u64 = 0x10000000000 + 64;
+    let test_mem = VirtioTestMemoryAccess::new();
+    let mut device = VirtioPciTestDevice::new(&driver, 1, &test_mem, None);
+    let guest = VirtioTestGuest::new_split(&driver, &test_mem, 1, 4, false);
+    guest
+        .setup_pci_device(&mut device, guest.queue_features())
+        .await;
+    *device.config_value.lock() = Some(0x0000_0001_ffff_ffff);
+    let before = (device.pci_device.read_u32(20) >> 8) & 0xff;
+    assert_eq!(
+        read_config_u32(&mut device.pci_device, CONFIG_BASE).await,
+        u32::MAX
+    );
+    {
+        let mut value = device.config_value.lock();
+        let notifier = device.config_notifier.lock();
+        for low in 0..256 {
+            *value = Some(0x0000_0002_0000_0000 | low);
+            notifier.as_ref().unwrap().notify();
+        }
+    }
+    assert_eq!(
+        read_config_u32(&mut device.pci_device, CONFIG_BASE + 4).await,
+        2
+    );
+    assert_eq!((device.pci_device.read_u32(20) >> 8) & 0xff, before + 1);
+    assert_eq!(device.pci_device.read_u32(60) & 2, 0);
+    let before = (device.pci_device.read_u32(20) >> 8) & 0xff;
+    assert_eq!(
+        read_config_u32(&mut device.pci_device, CONFIG_BASE).await,
+        255
+    );
+    assert_eq!(
+        read_config_u32(&mut device.pci_device, CONFIG_BASE + 4).await,
+        2
+    );
+    assert_eq!((device.pci_device.read_u32(20) >> 8) & 0xff, before);
+    yield_and_poll_device(&mut device.pci_device).await;
+    assert_eq!((device.pci_device.read_u32(20) >> 8) & 0xff, 1);
+    assert_eq!(device.pci_device.read_u32(60) & 2, 2);
+    device
+        .config_notifier
+        .lock()
+        .as_ref()
+        .unwrap()
+        .request_reset();
+    assert_eq!((device.pci_device.read_u32(20) >> 8) & 0xff, 1);
+    assert_eq!(device.pci_device.read_u32(20) & 0x40, 0x40);
+    yield_and_poll_device(&mut device.pci_device).await;
+    assert_eq!(device.pci_device.read_u32(20) & 0x40, 0x40);
+    device.pci_device.reset().await;
+    assert_eq!((device.pci_device.read_u32(20) >> 8) & 0xff, 1);
+}
+
+#[async_test]
+async fn pci_config_generation_wrap_preserves_adjacent_fields(driver: DefaultDriver) {
+    let test_mem = VirtioTestMemoryAccess::new();
+    let mut device = VirtioPciTestDevice::new(&driver, 4, &test_mem, None);
+    let guest = VirtioTestGuest::new_split(&driver, &test_mem, 4, 4, false);
+    guest
+        .setup_pci_device(&mut device, guest.queue_features())
+        .await;
+    let status = device.pci_device.read_u32(20) & 0xff;
+    device.pci_device.write_u32(20, 2 << 16 | status);
+    let notifier = device.config_notifier.lock().clone().unwrap();
+    *device.config_value.lock() = Some(0);
+    for generation in 1..=256 {
+        assert_eq!(
+            read_config_u32(&mut device.pci_device, 0x10000000000 + 64).await,
+            generation - 1
+        );
+        {
+            let mut value = device.config_value.lock();
+            *value = Some(u64::from(generation));
+            notifier.notify();
+        }
+        let value = device.pci_device.read_u32(20);
+        assert_eq!(value >> 16, 2, "generation spilled into queue_select");
+        assert_eq!(value & 0xff, status);
+        assert_eq!((value >> 8) & 0xff, generation & 0xff);
+    }
+    device.pci_device.reset().await;
 }
 
 #[async_test]
@@ -4820,6 +5098,9 @@ async fn pci_save_restore_round_trip(driver: DefaultDriver) {
     guest
         .setup_pci_device(&mut dev, guest.queue_features())
         .await;
+    let notifier = dev.config_notifier.lock().clone().unwrap();
+    notifier.notify();
+    notifier.notify();
 
     // Stop the device (save path).
     dev.pci_device.stop().await;
@@ -4840,6 +5121,7 @@ async fn pci_save_restore_round_trip(driver: DefaultDriver) {
     );
     assert_eq!(saved.queues.len(), 1);
     assert!(saved.queues[0].common.enable);
+    assert_eq!(saved.common.config_generation, 1);
 
     // Create a new device and restore into it.
     let mut dev2 = VirtioPciTestDevice::new(&driver, 1, &test_mem, None);
@@ -4847,6 +5129,12 @@ async fn pci_save_restore_round_trip(driver: DefaultDriver) {
         .restore(saved)
         .await
         .expect("restore should succeed");
+    assert_eq!((dev2.pci_device.read_u32(20) >> 8) & 0xff, 1);
+    dev2.pci_device.read_u32(60);
+    dev2.config_notifier.lock().as_ref().unwrap().notify();
+    assert_eq!((dev2.pci_device.read_u32(20) >> 8) & 0xff, 2);
+    yield_and_poll_device(&mut dev2.pci_device).await;
+    assert_eq!(dev2.pci_device.read_u32(60) & 2, 2);
 
     // Verify stop is a no-op — restore must not start queues.
     dev2.pci_device.stop().await;
@@ -5244,7 +5532,7 @@ async fn stop_during_enable_preserves_driver_ok_pci(_driver: DefaultDriver) {
 }
 
 /// Verify that stop() during an in-flight disable drains the disable
-/// and fully resets status, including config_generation.
+/// and fully resets status without manufacturing a configuration notification.
 async fn verify_stop_drains_in_flight_disable(transport: &mut impl TestTransport) {
     // Write DRIVER_OK — starts an async Enable.
     transport.write_driver_ok();
@@ -5268,7 +5556,7 @@ async fn verify_stop_drains_in_flight_disable(transport: &mut impl TestTransport
     assert_eq!(
         transport.read_config_generation(),
         0,
-        "config_generation must be 0 after stop() drains an in-flight disable"
+        "status transitions must not advance config_generation"
     );
 }
 
@@ -5287,7 +5575,7 @@ async fn stop_drains_pending_reset_pci(_driver: DefaultDriver) {
 }
 
 /// Verify that stop() during an in-flight failed enable resets
-/// config_generation (the full reset_status path).
+/// status without manufacturing a configuration notification.
 async fn verify_stop_during_failed_enable_resets_config(transport: &mut impl TestTransport) {
     // Write DRIVER_OK — starts an async Enable that will fail.
     transport.write_driver_ok();
@@ -5303,7 +5591,7 @@ async fn verify_stop_during_failed_enable_resets_config(transport: &mut impl Tes
     assert_eq!(
         transport.read_config_generation(),
         0,
-        "config_generation must be 0 after stop() completes a failed enable"
+        "failed enable must not advance config_generation"
     );
 }
 

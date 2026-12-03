@@ -9,6 +9,7 @@ use super::task::StartParams;
 use super::task::TransportState;
 use super::task::TransportStateResult;
 use super::task::run_device_task;
+use crate::ConfigChangeNotifier;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
 use crate::VirtioDoorbells;
@@ -89,7 +90,6 @@ pub(crate) struct VirtioTransportCore {
     pub device_status: VirtioDeviceStatus,
     #[inspect(skip)]
     pub poll_waker: Option<std::task::Waker>,
-    pub config_generation: u32,
     #[inspect(skip)]
     pub doorbells: VirtioDoorbells,
     pub supports_save_restore: bool,
@@ -99,12 +99,14 @@ pub(crate) struct VirtioTransportCore {
     pub pending_status_deferred: Option<DeferredWrite>,
     #[inspect(with = "Vec::len")]
     pub stalled_io: Vec<StalledIo>,
+    #[inspect(flatten)]
+    config_change: ConfigChangeNotifier,
 }
 
 impl VirtioTransportCore {
     /// Create a new transport core, spawning the device task.
     pub fn new(
-        device: Box<dyn DynVirtioDevice>,
+        mut device: Box<dyn DynVirtioDevice>,
         driver: &impl Spawn,
         guest_memory: GuestMemory,
         doorbell_registration: Option<Arc<dyn DoorbellRegistration>>,
@@ -135,10 +137,13 @@ impl VirtioTransportCore {
             .with_version_1(true)
             .with_access_platform(true);
         let supports_save_restore = device.supports_save_restore();
+        let config_change = ConfigChangeNotifier::default();
+        device.set_config_change_notifier(config_change.clone());
 
         let (sender, receiver) = mesh::channel();
+        let task_config_change = config_change.clone();
         let device_task = driver.spawn("virtio-device-task", async move {
-            run_device_task(device, receiver).await;
+            run_device_task(device, receiver, task_config_change).await;
         });
 
         Ok(Self {
@@ -153,21 +158,35 @@ impl VirtioTransportCore {
             queues,
             device_status: VirtioDeviceStatus::new(),
             poll_waker: None,
-            config_generation: 0,
             doorbells: VirtioDoorbells::new(doorbell_registration),
             supports_save_restore,
             guest_memory,
             pending_status_deferred: None,
             stalled_io: Vec::new(),
+            config_change,
         })
     }
 
-    /// Bump config_generation and signal a config-change interrupt if
-    /// the device is in DRIVER_OK state.
-    pub fn update_config_generation(&mut self, ops: &mut dyn TransportOps) {
-        self.config_generation = self.config_generation.wrapping_add(1);
-        if self.device_status.driver_ok() {
-            ops.signal_config_change();
+    pub fn config_generation(&self) -> u32 {
+        self.config_change.generation()
+    }
+
+    pub fn status(&self) -> VirtioDeviceStatus {
+        let mut status = self.device_status;
+        if self.config_change.needs_reset() {
+            status.set_device_needs_reset(true);
+        }
+        status
+    }
+
+    fn process_config_change(&mut self, ops: &mut dyn TransportOps) {
+        if let Some(change) = self.config_change.take_pending() {
+            if change.needs_reset {
+                self.device_status.set_device_needs_reset(true);
+            }
+            if change.notify && self.device_status.driver_ok() {
+                ops.signal_config_change();
+            }
         }
     }
 
@@ -182,7 +201,7 @@ impl VirtioTransportCore {
         }
     }
 
-    /// Reset all virtio transport configuration to power-on defaults.
+    /// Reset virtio transport configuration, preserving its generation counter.
     ///
     /// Per virtio spec v1.2 §2.4, writing 0 to device_status resets
     /// the device and all its configuration.
@@ -204,11 +223,11 @@ impl VirtioTransportCore {
             // Deferred IO — drop pending writes and stalled accesses.
             pending_status_deferred,
             stalled_io,
+            config_change,
 
             // Reset below.
             doorbells,
             device_status,
-            config_generation,
             device_feature_select,
             driver_feature,
             driver_feature_select,
@@ -218,10 +237,10 @@ impl VirtioTransportCore {
 
         drop(pending_status_deferred.take());
         stalled_io.clear();
+        config_change.clear();
 
         doorbells.clear();
         *device_status = VirtioDeviceStatus::new();
-        *config_generation = 0;
         ops.reset_interrupts();
 
         *device_feature_select = 0;
@@ -257,6 +276,7 @@ impl VirtioTransportCore {
         match result {
             TransportStateResult::EnableComplete(true) => {
                 self.device_status.set_driver_ok(true);
+                self.config_change.set_driver_ok(true);
             }
             TransportStateResult::EnableComplete(false) | TransportStateResult::DisableComplete => {
                 self.reset_status(ops);
@@ -283,7 +303,7 @@ impl VirtioTransportCore {
         );
 
         if val == 0 {
-            if self.device_status.as_u32() == 0 {
+            if self.status().as_u32() == 0 {
                 return;
             }
             if !self.device_status.driver_ok() {
@@ -311,7 +331,6 @@ impl VirtioTransportCore {
 
         if !self.device_status.features_ok() && new_status.features_ok() {
             self.device_status.set_features_ok(true);
-            self.update_config_generation(ops);
         }
 
         if !self.device_status.driver_ok() && new_status.driver_ok() {
@@ -350,6 +369,8 @@ impl VirtioTransportCore {
     /// transition.
     pub fn poll_device(&mut self, ops: &mut dyn TransportOps, cx: &mut std::task::Context<'_>) {
         self.poll_waker = Some(cx.waker().clone());
+        self.config_change.register_waker(cx);
+        self.process_config_change(ops);
 
         if let Poll::Ready(result) = self.state.poll(cx) {
             // Complete the deferred STATUS write before applying the
@@ -457,12 +478,12 @@ impl VirtioTransportCore {
             return Err(SaveError::NotSupported);
         }
         Ok(super::saved_state::state::CommonSavedState {
-            device_status: self.device_status.into(),
+            device_status: self.status().into(),
             driver_feature_banks: (0..2usize).map(|i| self.driver_feature.bank(i)).collect(),
             device_feature_select: self.device_feature_select,
             driver_feature_select: self.driver_feature_select,
             queue_select: self.queue_select,
-            config_generation: self.config_generation,
+            config_generation: self.config_generation(),
         })
     }
 
@@ -518,7 +539,6 @@ impl VirtioTransportCore {
         self.device_feature_select = common.device_feature_select;
         self.driver_feature_select = common.driver_feature_select;
         self.queue_select = common.queue_select;
-        self.config_generation = common.config_generation;
 
         // Restore per-queue parameters.
         for (i, (q, msix_vector)) in queue_items.into_iter().enumerate() {
@@ -535,6 +555,8 @@ impl VirtioTransportCore {
         }
 
         self.device_status = VirtioDeviceStatus::from(common.device_status);
+        self.config_change
+            .restore(common.config_generation, self.device_status.driver_ok());
 
         // Verify ephemeral runtime state.
         assert!(!self.state.is_busy());

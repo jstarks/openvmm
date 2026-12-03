@@ -414,8 +414,8 @@ impl VirtioPciDevice {
             }
             VirtioPciCommonCfg::DEVICE_STATUS => {
                 self.core.queue_select << 16
-                    | self.core.config_generation << 8
-                    | self.core.device_status.as_u32()
+                    | (self.core.config_generation() & 0xff) << 8
+                    | self.core.status().as_u32()
             }
             VirtioPciCommonCfg::QUEUE_SIZE => {
                 let size = self

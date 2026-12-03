@@ -9,7 +9,6 @@ use super::task::StartParams;
 use super::task::TransportState;
 use super::task::TransportStateResult;
 use super::task::run_device_task;
-use crate::ConfigChangeNotifier;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
 use crate::VirtioDoorbells;
@@ -17,6 +16,7 @@ use crate::queue::QueueParams;
 use crate::queue::QueueState;
 use crate::spec::VirtioDeviceFeatures;
 use crate::spec::VirtioDeviceStatus;
+use crate::{ConfigEvent, ConfigEventReceiver};
 use chipset_device::io::deferred::DeferredWrite;
 use guestmem::DoorbellRegistration;
 use guestmem::GuestMemory;
@@ -99,8 +99,33 @@ pub(crate) struct VirtioTransportCore {
     pub pending_status_deferred: Option<DeferredWrite>,
     #[inspect(with = "Vec::len")]
     pub stalled_io: Vec<StalledIo>,
-    #[inspect(flatten)]
-    config_change: ConfigChangeNotifier,
+    #[inspect(skip)]
+    config_events: Option<ConfigEventReceiver>,
+    config_notify_pending: bool,
+    #[inspect(with = "|c| c.lock().generation")]
+    config_cursor: Arc<parking_lot::Mutex<ConfigCursor>>,
+}
+
+/// Private to the transport. The device task records the revision before
+/// completing guest IO; PCI and MMIO read the resulting generation synchronously.
+#[derive(Default)]
+pub(super) struct ConfigCursor {
+    generation: u32,
+    observed: Option<u64>,
+    stopped_revision: u64,
+}
+
+impl ConfigCursor {
+    pub(super) fn observe(&mut self, revision: u64) {
+        if self.observed != Some(revision) {
+            self.generation = self.generation.wrapping_add(1);
+            self.observed = Some(revision);
+        }
+    }
+
+    pub(super) fn stopped(&mut self, revision: u64) {
+        self.stopped_revision = revision;
+    }
 }
 
 impl VirtioTransportCore {
@@ -137,13 +162,16 @@ impl VirtioTransportCore {
             .with_version_1(true)
             .with_access_platform(true);
         let supports_save_restore = device.supports_save_restore();
-        let config_change = ConfigChangeNotifier::default();
-        device.set_config_change_notifier(config_change.clone());
+        let config_events = device.take_config_events();
+        let config_cursor = Arc::new(parking_lot::Mutex::new(ConfigCursor {
+            observed: Some(0),
+            ..Default::default()
+        }));
 
         let (sender, receiver) = mesh::channel();
-        let task_config_change = config_change.clone();
+        let cursor = config_cursor.clone();
         let device_task = driver.spawn("virtio-device-task", async move {
-            run_device_task(device, receiver, task_config_change).await;
+            run_device_task(device, receiver, cursor).await;
         });
 
         Ok(Self {
@@ -163,30 +191,33 @@ impl VirtioTransportCore {
             guest_memory,
             pending_status_deferred: None,
             stalled_io: Vec::new(),
-            config_change,
+            config_events,
+            config_notify_pending: false,
+            config_cursor,
         })
     }
 
     pub fn config_generation(&self) -> u32 {
-        self.config_change.generation()
+        self.config_cursor.lock().generation
     }
 
     pub fn status(&self) -> VirtioDeviceStatus {
         let mut status = self.device_status;
-        if self.config_change.needs_reset() {
+        if self.config_events.as_ref().and_then(|e| e.pending()) == Some(ConfigEvent::NeedsReset) {
             status.set_device_needs_reset(true);
         }
         status
     }
 
     fn process_config_change(&mut self, ops: &mut dyn TransportOps) {
-        if let Some(change) = self.config_change.take_pending() {
-            if change.needs_reset {
+        if let Some(event) = self.config_events.as_ref().and_then(|e| e.take()) {
+            self.config_notify_pending = true;
+            if event == ConfigEvent::NeedsReset {
                 self.device_status.set_device_needs_reset(true);
             }
-            if change.notify && self.device_status.driver_ok() {
-                ops.signal_config_change();
-            }
+        }
+        if self.device_status.driver_ok() && std::mem::take(&mut self.config_notify_pending) {
+            ops.signal_config_change();
         }
     }
 
@@ -223,7 +254,9 @@ impl VirtioTransportCore {
             // Deferred IO — drop pending writes and stalled accesses.
             pending_status_deferred,
             stalled_io,
-            config_change,
+            config_events: _,
+            config_notify_pending: _,
+            config_cursor: _,
 
             // Reset below.
             doorbells,
@@ -237,7 +270,6 @@ impl VirtioTransportCore {
 
         drop(pending_status_deferred.take());
         stalled_io.clear();
-        config_change.clear();
 
         doorbells.clear();
         *device_status = VirtioDeviceStatus::new();
@@ -276,7 +308,6 @@ impl VirtioTransportCore {
         match result {
             TransportStateResult::EnableComplete(true) => {
                 self.device_status.set_driver_ok(true);
-                self.config_change.set_driver_ok(true);
             }
             TransportStateResult::EnableComplete(false) | TransportStateResult::DisableComplete => {
                 self.reset_status(ops);
@@ -303,6 +334,7 @@ impl VirtioTransportCore {
         );
 
         if val == 0 {
+            self.discard_config_events();
             if self.status().as_u32() == 0 {
                 return;
             }
@@ -369,8 +401,9 @@ impl VirtioTransportCore {
     /// transition.
     pub fn poll_device(&mut self, ops: &mut dyn TransportOps, cx: &mut std::task::Context<'_>) {
         self.poll_waker = Some(cx.waker().clone());
-        self.config_change.register_waker(cx);
-        self.process_config_change(ops);
+        if let Some(events) = &self.config_events {
+            events.register(cx.waker());
+        }
 
         if let Poll::Ready(result) = self.state.poll(cx) {
             // Complete the deferred STATUS write before applying the
@@ -380,6 +413,16 @@ impl VirtioTransportCore {
                 deferred.complete();
             }
             self.apply_transport_result(ops, result);
+        }
+        if !self.state.is_busy() {
+            self.process_config_change(ops);
+        }
+    }
+
+    fn discard_config_events(&mut self) {
+        self.config_notify_pending = false;
+        if let Some(events) = &self.config_events {
+            events.take();
         }
     }
 
@@ -447,6 +490,7 @@ impl VirtioTransportCore {
     /// `ChangeDeviceState::reset()` implementation.
     pub async fn reset(&mut self, ops: &mut dyn TransportOps) {
         let _ = self.state.drain().await;
+        self.discard_config_events();
         let _ = self.device_sender.call(DeviceCommand::Reset, ()).await;
         self.reset_status(ops);
     }
@@ -477,13 +521,21 @@ impl VirtioTransportCore {
         if !self.supports_save_restore {
             return Err(SaveError::NotSupported);
         }
+        let pending = self.config_events.as_ref().and_then(|e| e.pending());
+        let mut status = self.device_status;
+        if pending == Some(ConfigEvent::NeedsReset) {
+            status.set_device_needs_reset(true);
+        }
+        let cursor = self.config_cursor.lock();
         Ok(super::saved_state::state::CommonSavedState {
-            device_status: self.status().into(),
+            device_status: status.into(),
             driver_feature_banks: (0..2usize).map(|i| self.driver_feature.bank(i)).collect(),
             device_feature_select: self.device_feature_select,
             driver_feature_select: self.driver_feature_select,
             queue_select: self.queue_select,
-            config_generation: self.config_generation(),
+            config_generation: cursor.generation,
+            config_unobserved: cursor.observed != Some(cursor.stopped_revision),
+            config_notify_pending: self.config_notify_pending || pending.is_some(),
         })
     }
 
@@ -555,8 +607,12 @@ impl VirtioTransportCore {
         }
 
         self.device_status = VirtioDeviceStatus::from(common.device_status);
-        self.config_change
-            .restore(common.config_generation, self.device_status.driver_ok());
+        self.config_notify_pending = common.config_notify_pending;
+        {
+            let mut cursor = self.config_cursor.lock();
+            cursor.generation = common.config_generation;
+            cursor.observed = (!common.config_unobserved).then_some(cursor.stopped_revision);
+        }
 
         // Verify ephemeral runtime state.
         assert!(!self.state.is_busy());

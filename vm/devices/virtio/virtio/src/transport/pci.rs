@@ -682,7 +682,7 @@ impl VirtioPciDevice {
             return defer_config_read(
                 &self.core.device_sender,
                 dev_offset,
-                len as u8,
+                len,
                 ConfigReadCompletion::LeftAlignedDword,
             );
         }
@@ -1027,7 +1027,7 @@ impl MmioIntercept for VirtioPciDevice {
             return defer_config_read(
                 &self.core.device_sender,
                 offset - BAR0_DEVICE_CFG_OFFSET,
-                data.len() as u8,
+                data.len(),
                 ConfigReadCompletion::Exact,
             );
         }

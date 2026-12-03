@@ -471,7 +471,7 @@ impl MmioIntercept for VirtioMmioDevice {
             return defer_config_read(
                 &self.core.device_sender,
                 offset - VirtioMmioRegister::CONFIG.0,
-                data.len() as u8,
+                data.len(),
                 ConfigReadCompletion::Exact,
             );
         }

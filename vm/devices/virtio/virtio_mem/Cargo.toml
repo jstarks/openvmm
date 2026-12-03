@@ -27,6 +27,7 @@ chipset_device.workspace = true
 inspect = { workspace = true, features = ["initiate"] }
 membacking.workspace = true
 memory_range.workspace = true
+mesh.workspace = true
 pal_event.workspace = true
 pci_core.workspace = true
 

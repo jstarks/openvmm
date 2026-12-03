@@ -8,7 +8,7 @@
 //! The transports become thin MMIO/PCI forwarders that send RPCs to
 //! the task.
 
-use crate::ConfigChangeNotifier;
+use super::core::ConfigCursor;
 use crate::DynVirtioDevice;
 use crate::QueueResources;
 use crate::queue::QueueState;
@@ -255,10 +255,10 @@ impl DeviceTask {
 }
 
 /// Runs the device task, processing commands from the transport.
-pub async fn run_device_task(
+pub(super) async fn run_device_task(
     device: Box<dyn DynVirtioDevice>,
     mut recv: mesh::Receiver<DeviceCommand>,
-    config_change: ConfigChangeNotifier,
+    cursor: std::sync::Arc<parking_lot::Mutex<ConfigCursor>>,
 ) {
     let mut task = DeviceTask {
         max_queues: device.traits().max_queues,
@@ -274,7 +274,15 @@ pub async fn run_device_task(
                 rpc.handle(async |()| task.disable().await).await;
             }
             DeviceCommand::Stop(rpc) => {
-                rpc.handle(async |()| task.stop().await).await;
+                rpc.handle(async |()| {
+                    let queues = task.stop().await;
+                    if task.device.supports_save_restore() {
+                        let revision = task.device.read_config(0, &mut []).await;
+                        cursor.lock().stopped(revision);
+                    }
+                    queues
+                })
+                .await;
             }
             DeviceCommand::Start(rpc) => {
                 // Start is used by ChangeDeviceState::start(), which is
@@ -299,19 +307,10 @@ pub async fn run_device_task(
                 completion,
                 deferred,
             } => {
-                // Rearm before sampling data so updates racing an asynchronous
-                // read cannot be mistaken for already-observed changes.
-                config_change.observe_config_read();
-                let start_word = offset & !3;
-                let end = offset as usize + len as usize;
-                let mut buf = [0u8; 12];
-                for word_off in (start_word as usize..end).step_by(4) {
-                    let val = task.device.read_registers_u32(word_off as u16).await;
-                    let i = word_off - start_word as usize;
-                    buf[i..i + 4].copy_from_slice(&val.to_ne_bytes());
-                }
-                let byte_off = (offset - start_word) as usize;
-                let data = &buf[byte_off..byte_off + len as usize];
+                let mut buf = [0; 8];
+                let data = &mut buf[..usize::from(len)];
+                let revision = task.device.read_config(offset, data).await;
+                cursor.lock().observe(revision);
                 match completion {
                     ConfigReadCompletion::Exact => deferred.complete(data),
                     ConfigReadCompletion::LeftAlignedDword => {
@@ -364,13 +363,20 @@ pub async fn run_device_task(
 pub fn defer_config_read(
     sender: &mesh::Sender<DeviceCommand>,
     offset: u16,
-    len: u8,
+    len: usize,
     completion: ConfigReadCompletion,
 ) -> IoResult {
+    let max = match completion {
+        ConfigReadCompletion::Exact => 8,
+        ConfigReadCompletion::LeftAlignedDword => 4,
+    };
+    if !(1..=max).contains(&len) {
+        return IoResult::Err(chipset_device::io::IoError::InvalidAccessSize);
+    }
     let (deferred, token) = defer_read();
     sender.send(DeviceCommand::ReadConfig {
         offset,
-        len,
+        len: len as u8,
         completion,
         deferred,
     });

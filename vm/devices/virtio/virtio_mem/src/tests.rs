@@ -53,26 +53,29 @@ fn request(kind: u16, address: u64, blocks: u16) -> Request {
 async fn handle(device: &Device, request: &Request) -> Response {
     Worker {
         memory: device.memory.clone(),
-        policy: device.policy.clone(),
+        config: device.config.clone(),
     }
     .handle(request)
     .await
 }
 
 async fn config_u64(device: &mut Device, offset: u16) -> u64 {
-    let low = VirtioDevice::read_registers_u32(device, offset).await;
-    let high = VirtioDevice::read_registers_u32(device, offset + 4).await;
-    u64::from(low) | (u64::from(high) << 32)
+    let mut bytes = [0; 8];
+    device.read_config(offset, &mut bytes).await;
+    u64::from_le_bytes(bytes)
 }
 
 const SIZE_BOUNDARY: u64 = 1 << 32;
 
-struct ConfigRam(AtomicU64);
+struct ConfigRam {
+    size: AtomicU64,
+    delay_next_sample: Mutex<Option<mesh::OneshotReceiver<()>>>,
+}
 
 impl inspect::Inspect for ConfigRam {
     fn inspect(&self, req: inspect::Request<'_>) {
         req.respond()
-            .field("plugged_size", self.0.load(Ordering::Relaxed));
+            .field("plugged_size", self.size.load(Ordering::Relaxed));
     }
 }
 
@@ -88,19 +91,19 @@ impl RamControl for ConfigRam {
         BLOCK
     }
     async fn plug(&self, _address: u64, len: u64) -> Result<(), RamError> {
-        self.0.fetch_add(len, Ordering::Relaxed);
+        self.size.fetch_add(len, Ordering::Relaxed);
         Ok(())
     }
     async fn unplug(&self, _address: u64, len: u64) -> Result<(), RamError> {
-        self.0.fetch_sub(len, Ordering::Relaxed);
+        self.size.fetch_sub(len, Ordering::Relaxed);
         Ok(())
     }
     async fn unplug_all(&self) -> Result<(), RamError> {
-        self.0.store(0, Ordering::Relaxed);
+        self.size.store(0, Ordering::Relaxed);
         Ok(())
     }
     async fn state(&self, address: u64, len: u64) -> Result<RamState, RamError> {
-        let end = BASE + self.0.load(Ordering::Relaxed);
+        let end = BASE + self.size.load(Ordering::Relaxed);
         Ok(if address >= end {
             RamState::Unplugged
         } else if address + len <= end {
@@ -110,21 +113,68 @@ impl RamControl for ConfigRam {
         })
     }
     async fn plugged_size(&self) -> Result<u64, RamError> {
-        Ok(self.0.load(Ordering::Relaxed))
+        let size = self.size.load(Ordering::Relaxed);
+        let delay = self.delay_next_sample.lock().take();
+        if let Some(delay) = delay {
+            delay.await.unwrap();
+        }
+        Ok(size)
     }
 }
 
 async fn config_device(driver: &DefaultDriver) -> (Device, Arc<ConfigRam>, Worker) {
-    let memory = Arc::new(ConfigRam(AtomicU64::new(SIZE_BOUNDARY - BLOCK)));
+    let memory = Arc::new(ConfigRam {
+        size: AtomicU64::new(SIZE_BOUNDARY - BLOCK),
+        delay_next_sample: Mutex::new(None),
+    });
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
     let device = Device::new(&source, memory.clone(), memory.size(), None)
         .await
         .unwrap();
     let worker = Worker {
         memory: device.memory.clone(),
-        policy: device.policy.clone(),
+        config: device.config.clone(),
     };
     (device, memory, worker)
+}
+
+#[async_test]
+async fn full_size_read_uses_one_owner_sample(driver: DefaultDriver) {
+    let (mut device, memory, _) = config_device(&driver).await;
+    let (release, delay) = mesh::oneshot();
+    *memory.delay_next_sample.lock() = Some(delay);
+    let mut bytes = [0; 8];
+    {
+        let mut read = std::pin::pin!(device.read_config(40, &mut bytes));
+        assert!(futures::poll!(&mut read).is_pending());
+        memory.size.store(SIZE_BOUNDARY, Ordering::Relaxed);
+        release.send(());
+        assert_eq!(read.await, 0);
+    }
+    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY - BLOCK);
+    assert_eq!(device.read_config(40, &mut bytes).await, 1);
+    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
+}
+
+#[async_test]
+async fn delayed_worker_sample_does_not_overwrite_newer_config(driver: DefaultDriver) {
+    let (mut device, memory, worker) = config_device(&driver).await;
+    let (release, delay) = mesh::oneshot();
+    *memory.delay_next_sample.lock() = Some(delay);
+    let query = request(3, BASE, 1);
+    let mut worker = std::pin::pin!(worker.handle(&query));
+    assert!(futures::poll!(&mut worker).is_pending());
+
+    memory.size.store(SIZE_BOUNDARY, Ordering::Relaxed);
+    let mut bytes = [0; 8];
+    let (revision, ()) = futures::join!(device.read_config(40, &mut bytes), async {
+        release.send(());
+        assert_eq!(worker.await.status.get(), ACK);
+    });
+    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
+    assert_eq!(revision, 1);
+    assert_eq!(device.read_config(40, &mut bytes).await, revision);
+    assert_eq!(u64::from_le_bytes(bytes), SIZE_BOUNDARY);
 }
 
 async fn transport_u32(
@@ -173,7 +223,7 @@ async fn verify_plugged_size_generation(
         transport_u32(transport, config + 40).await,
         (SIZE_BOUNDARY - BLOCK) as u32
     );
-    memory.0.store(SIZE_BOUNDARY, Ordering::Relaxed);
+    memory.size.store(SIZE_BOUNDARY, Ordering::Relaxed);
     assert_eq!(transport_u32(transport, config + 44).await, 1);
     assert_ne!(
         transport_u32(transport, generation).await >> shift & 0xff,
@@ -191,21 +241,15 @@ async fn verify_plugged_size_generation(
         (Some(request(2, 0, 0)), 0),
     ] {
         let before = transport_u32(transport, generation).await >> shift & 0xff;
-        if let Some(request) = request {
-            assert_eq!(worker.handle(&request).await.status.get(), ACK);
-            assert_ne!(
-                transport_u32(transport, generation).await >> shift & 0xff,
-                before,
-                "request completion must change generation before another config read"
-            );
+        if let Some(request) = &request {
+            assert_eq!(worker.handle(request).await.status.get(), ACK);
         }
-        let before = transport_u32(transport, generation).await >> shift & 0xff;
         let low = transport_u32(transport, config + 40).await;
         let high = transport_u32(transport, config + 44).await;
         assert_eq!(u64::from(low) | u64::from(high) << 32, expected);
         assert_eq!(
             transport_u32(transport, generation).await >> shift & 0xff,
-            before
+            (before + u32::from(request.is_some())) & 0xff
         );
     }
     transport.poll_device(&mut std::task::Context::from_waker(std::task::Waker::noop()));
@@ -480,17 +524,40 @@ async fn independent_windows_do_not_share_plug_state_or_reset_effects(driver: De
 #[async_test]
 async fn device_reset_preserves_ram_and_owner_reset_clears_it(driver: DefaultDriver) {
     let (manager, memory, mut device) = build(&driver, BLOCK).await;
+    let events = device.take_config_events().unwrap();
+    async fn sizes(device: &mut Device) -> (u64, u64, u64) {
+        let mut bytes = [0; 16];
+        let revision = device.read_config(40, &mut bytes).await;
+        let (plugged, requested) = bytes.split_at(8);
+        (
+            revision,
+            u64::from_le_bytes(plugged.try_into().unwrap()),
+            u64::from_le_bytes(requested.try_into().unwrap()),
+        )
+    }
+
+    assert_eq!(sizes(&mut device).await, (0, 0, BLOCK));
     assert_eq!(
         handle(&device, &request(0, BASE, 1)).await.status.get(),
         ACK
     );
     memory.write_plain(BASE, &123u64).unwrap();
     VirtioDevice::reset(&mut device).await;
-    assert_eq!(config_u64(&mut device, 40).await, BLOCK);
+    assert_eq!(sizes(&mut device).await, (1, BLOCK, BLOCK));
+    assert_eq!(events.pending(), None);
     assert_eq!(memory.read_plain::<u64>(BASE).unwrap(), 123);
+
+    device.set_requested_size(CAPACITY).unwrap();
+    assert_eq!(sizes(&mut device).await, (2, BLOCK, CAPACITY));
+    assert_eq!(events.take(), Some(virtio::ConfigEvent::Notify));
+    device.set_requested_size(CAPACITY).unwrap();
+    assert!(device.set_requested_size(1).is_err());
+    assert_eq!(sizes(&mut device).await, (2, BLOCK, CAPACITY));
+    assert_eq!(events.pending(), None);
+
     manager.reset_dynamic_ram().await.unwrap();
-    assert_eq!(config_u64(&mut device, 40).await, 0);
-    assert_eq!(config_u64(&mut device, 48).await, BLOCK);
+    assert_eq!(sizes(&mut device).await, (3, 0, CAPACITY));
+    assert_eq!(events.pending(), None);
 }
 
 #[async_test]
@@ -594,7 +661,7 @@ async fn inspect_control_resizes_a_running_queue_and_reports_owner_state(driver:
     let mut actual = inspect::inspect("memory/plugged_size", &mut device);
     actual.resolve().await;
     assert_eq!(actual.results().to_string(), "0");
-    assert_eq!(device.policy.lock().requested_size, BLOCK);
+    assert_eq!(device.config.policy.lock().requested_size, BLOCK);
 }
 
 #[async_test]
@@ -614,7 +681,7 @@ async fn inspect_control_notifies_the_transport_without_active_queues(driver: De
     }
 
     let (_manager, memory, device) = build(&driver, 0).await;
-    let policy = device.policy.clone();
+    let config = device.config.clone();
     let source = VmTaskDriverSource::new(SingleDriverBackend::new(driver.clone()));
     let mut transport = VirtioMmioDevice::new(
         Box::new(device),
@@ -634,10 +701,13 @@ async fn inspect_control_notifies_the_transport_without_active_queues(driver: De
     .await
     .unwrap();
     poll(&mut transport);
-    assert_eq!(read(&mut transport, 0xfc), 1);
+    assert_eq!(read(&mut transport, 0xfc), 0);
     assert_eq!(read(&mut transport, 96), 0);
-    assert_eq!(policy.lock().requested_size, BLOCK);
+    assert_eq!(config.policy.lock().requested_size, BLOCK);
     enable_config_notifications(&mut transport, 112).await;
+    poll(&mut transport);
+    assert_eq!(read(&mut transport, 96), 2);
+    transport.mmio_write(100, &2u32.to_le_bytes()).unwrap();
     inspect::update(
         "device/worker/requested_size",
         &BLOCK.to_string(),
@@ -651,18 +721,19 @@ async fn inspect_control_notifies_the_transport_without_active_queues(driver: De
             .is_err()
     );
     poll(&mut transport);
-    assert_eq!(read(&mut transport, 0xfc), 1);
+    assert_eq!(read(&mut transport, 0xfc), 0);
     assert_eq!(read(&mut transport, 96), 0);
     assert_eq!(transport_u32(&mut transport, 0x130).await, BLOCK as u32);
+    assert_eq!(read(&mut transport, 0xfc), 1);
     inspect::update("device/worker/requested_size", "0", &mut transport)
         .await
         .unwrap();
-    assert_eq!(read(&mut transport, 0xfc), 2);
+    assert_eq!(read(&mut transport, 0xfc), 1);
     poll(&mut transport);
     assert_eq!(read(&mut transport, 96), 2);
     vmcore::device_state::ChangeDeviceState::reset(&mut transport).await;
-    assert_eq!(read(&mut transport, 0xfc), 2);
-    assert_eq!(policy.lock().requested_size, 0);
+    assert_eq!(read(&mut transport, 0xfc), 1);
+    assert_eq!(config.policy.lock().requested_size, 0);
     assert_eq!(transport_u32(&mut transport, 0x130).await, 0);
     inspect::update(
         "device/worker/requested_size",
@@ -672,9 +743,9 @@ async fn inspect_control_notifies_the_transport_without_active_queues(driver: De
     .await
     .unwrap();
     poll(&mut transport);
-    assert_eq!(read(&mut transport, 0xfc), 3);
+    assert_eq!(read(&mut transport, 0xfc), 2);
     assert_eq!(read(&mut transport, 96), 0);
-    assert_eq!(policy.lock().requested_size, BLOCK);
+    assert_eq!(config.policy.lock().requested_size, BLOCK);
 }
 
 struct QueueGuest {
@@ -894,13 +965,16 @@ async fn backing_failure_reports_error_and_preserves_last_config_snapshot(driver
     )
     .await
     .unwrap();
+    let events = device.take_config_events().unwrap();
     assert_eq!(
         VirtioDevice::read_registers_u32(&mut device, 40).await,
         BLOCK as u32
     );
-    assert!(device.policy.lock().failed.is_some());
+    assert!(device.config.policy.lock().failed.is_some());
+    assert_eq!(events.take(), Some(virtio::ConfigEvent::NeedsReset));
     assert_eq!(
         handle(&device, &request(3, BASE, 1)).await.status.get(),
         ERROR
     );
+    assert_eq!(events.take(), Some(virtio::ConfigEvent::NeedsReset));
 }

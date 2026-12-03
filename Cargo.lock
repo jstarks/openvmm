@@ -10559,6 +10559,7 @@ dependencies = [
  "inspect",
  "membacking",
  "memory_range",
+ "mesh",
  "pal_async",
  "pal_event",
  "parking_lot",

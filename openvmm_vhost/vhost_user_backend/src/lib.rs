@@ -59,12 +59,19 @@ pub struct VhostUserDeviceServer {
 
 impl VhostUserDeviceServer {
     /// Create a new server wrapping the given device.
-    pub fn new(device: Box<dyn DynVirtioDevice>) -> Self {
-        Self {
+    ///
+    /// Rejects configuration-change sources because the backend-request
+    /// notification channel and frontend consistency handling are unsupported.
+    pub fn new(mut device: Box<dyn DynVirtioDevice>) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            device.take_config_events().is_none(),
+            "vhost-user backend does not support device configuration-change sources"
+        );
+        Ok(Self {
             device,
             guest_memory: GuestMemory::empty(),
             region_info: Vec::new(),
-        }
+        })
     }
 
     /// Listen on `path` and serve a single client connection.
@@ -733,6 +740,7 @@ mod tests {
         traits: DeviceTraits,
         started_queues: Vec<u16>,
         stopped_queues: Vec<u16>,
+        config_change: Option<virtio::ConfigEventReceiver>,
     }
 
     impl MockDevice {
@@ -747,6 +755,7 @@ mod tests {
                 },
                 started_queues: Vec::new(),
                 stopped_queues: Vec::new(),
+                config_change: None,
             }
         }
     }
@@ -756,6 +765,10 @@ mod tests {
     }
 
     impl VirtioDevice for MockDevice {
+        fn take_config_events(&mut self) -> Option<virtio::ConfigEventReceiver> {
+            self.config_change.take()
+        }
+
         fn traits(&self) -> DeviceTraits {
             self.traits.clone()
         }
@@ -789,6 +802,16 @@ mod tests {
             self.started_queues.clear();
             self.stopped_queues.clear();
         }
+    }
+
+    #[test]
+    fn rejects_device_configuration_change_source() {
+        let mut device = MockDevice::new();
+        device.config_change = Some(virtio::config_event_channel().1);
+        let error = VhostUserDeviceServer::new(Box::new(device))
+            .err()
+            .expect("unsupported configuration-change capability must be rejected");
+        assert!(error.to_string().contains("configuration-change"));
     }
 
     /// Helper: create a Unix socket pair for testing.
@@ -841,7 +864,7 @@ mod tests {
         let backend_polled = PolledSocket::new(&driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
 
-        let server = VhostUserDeviceServer::new(Box::new(MockDevice::new()));
+        let server = VhostUserDeviceServer::new(Box::new(MockDevice::new())).unwrap();
 
         // Frontend side: drive the handshake.
         let frontend_polled = PolledSocket::new(&driver, frontend_stream).unwrap();
@@ -1146,7 +1169,7 @@ mod tests {
         let (frontend_stream, backend_stream) = socket_pair();
         let backend_polled = PolledSocket::new(&driver, backend_stream).unwrap();
         let backend_socket = VhostUserSocket::new(backend_polled);
-        let server = VhostUserDeviceServer::new(Box::new(device));
+        let server = VhostUserDeviceServer::new(Box::new(device)).unwrap();
 
         let frontend_polled = PolledSocket::new(&driver, frontend_stream).unwrap();
         let frontend = VhostUserSocket::new(frontend_polled);

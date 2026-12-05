@@ -800,6 +800,62 @@ mod tests {
     }
 
     #[test]
+    fn split_locked_bit_requests_use_supported_native_atomics() {
+        use x86_system::mmu::translate::{Reply, Request, perform};
+        for (address, size, width) in [
+            (7, 2, Width::Word),
+            (6, 4, Width::Dword),
+            (14, 8, Width::Qword),
+            (62, 8, Width::Qword),
+        ] {
+            for source in [7, u64::from(size) * 8 - 1] {
+                for operation in [
+                    integer::Operation::BitSet,
+                    integer::Operation::BitReset,
+                    integer::Operation::BitComplement,
+                ] {
+                    for old_bit in [false, true] {
+                        let memory = fixture();
+                        let access = memory.partition.access();
+                        let ram = access.ram();
+                        let byte = (address + source / 8) as usize;
+                        let mask = 1 << (source % 8);
+                        let mut expected = [0x55u8; 128];
+                        expected[byte] = (expected[byte] & !mask) | if old_bit { mask } else { 0 };
+                        memory.write_at(0, &expected).unwrap();
+                        let evaluated = integer::evaluate(
+                            operation,
+                            read(&ram, address, size),
+                            source,
+                            width,
+                            0x40246,
+                        );
+                        let request = Request::AtomicInteger {
+                            address,
+                            size,
+                            operation,
+                            source,
+                            flags: 0x40246,
+                        };
+                        assert_eq!(
+                            perform(&ram, request).unwrap(),
+                            Reply::AtomicFlags(evaluated.flags)
+                        );
+                        expected[byte] = match operation {
+                            integer::Operation::BitSet => expected[byte] | mask,
+                            integer::Operation::BitReset => expected[byte] & !mask,
+                            _ => expected[byte] ^ mask,
+                        };
+                        let mut actual = [0; 128];
+                        memory.read_at(0, &mut actual).unwrap();
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_atomic_profiles_never_modify_ram() {
         let memory = fixture();
         let access = memory.partition.access();

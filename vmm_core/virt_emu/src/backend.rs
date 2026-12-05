@@ -1033,6 +1033,10 @@ impl inspect::InspectMut for EmuProcessor<'_> {
         if let CpuLifecycle::Ready(core) = &self.state.cpu {
             response
                 .field("cpu_state", inspect::AsDebug(core.state()))
+                .field(
+                    "instruction",
+                    core.describe_instruction(&self.ram.access().ram()),
+                )
                 .field("halted", core.halted())
                 .field("pending_interrupt", core.pending())
                 .field("interrupt_shadow", core.shadow())

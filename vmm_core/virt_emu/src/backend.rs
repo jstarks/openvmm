@@ -641,6 +641,14 @@ impl EmuHypervisor {
                 },
                 ..x86_system::arch::svm::BASIC
             }
+        } else if architectural_apic {
+            // Keep AMD's firmware probe MSRs readable without permitting nested execution.
+            x86_system::arch::svm::State {
+                nrips,
+                npt,
+                bios_disabled: true,
+                ..x86_system::arch::svm::BASIC
+            }
         } else {
             x86_system::arch::svm::RESET
         };

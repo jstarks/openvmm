@@ -328,6 +328,45 @@ async fn self_modifying_code_invalidates_receipts_without_restarting_the_store(
 }
 
 #[async_test]
+async fn non_nested_amd_profile_keeps_svm_firmware_disabled(driver: DefaultDriver) {
+    let (mut bytes, owned) = fixture();
+    let code = [
+        0xb9, 0x14, 0x01, 0x01, 0xc0, 0x0f, 0x32, // mov ecx,VM_CR; rdmsr
+        0x89, 0xc6, // mov esi,eax
+        0xb8, 0x01, 0x00, 0x00, 0x80, 0x31, 0xc9, 0x0f, 0xa2, // CPUID 80000001h
+        0x89, 0xcf, // mov edi,ecx
+        0xb9, 0x14, 0x01, 0x01, 0xc0, 0x31, 0xc0, 0x31, 0xd2, 0x0f, 0x30, 0x0f,
+        0x32,
+        // mov ecx,VM_CR; xor eax,eax; xor edx,edx; wrmsr; rdmsr
+    ];
+    bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
+    let (partition, mut binder, _memory, _keeper) =
+        build_profile(&driver, &bytes, VmTime::from_100ns(0), true).await;
+    assert!(!partition.caps().nested_virt);
+    let mut vp = binder.bind().unwrap();
+    let initial = long_mode_registers(
+        owned.core.cpu,
+        super::shared_mmu_tests::config(),
+        owned.tables,
+        77,
+    );
+    vp.access_state(Vtl::Vtl0).set_registers(&initial).unwrap();
+    vp.set_execution_checkpoint(Some(CODE + code.len() as u64))
+        .unwrap();
+    let devices = Devices::new();
+    let stop = StopVpSource::new();
+    assert!(matches!(
+        vp.run_vp_counted(stop.checker(), &devices).await,
+        Err(VpHaltReason::PowerOff)
+    ));
+    let regs = vp.access_state(Vtl::Vtl0).registers().unwrap();
+    assert_eq!(regs.rsi, 16);
+    assert_ne!(regs.rdi & (1 << 2), 0);
+    assert_eq!(regs.rax, 16);
+    assert_eq!(regs.rdx, 0);
+}
+
+#[async_test]
 async fn real_vp_decode_receipts_match_uncached_execution_and_measure_hot_loop(
     driver: DefaultDriver,
 ) {

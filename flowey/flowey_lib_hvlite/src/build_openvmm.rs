@@ -17,6 +17,21 @@ pub enum OpenvmmFeature {
     Strudel,
 }
 
+impl std::str::FromStr for OpenvmmFeature {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "gdb" => Ok(Self::Gdb),
+            "tpm" => Ok(Self::Tpm),
+            "strudel" => Ok(Self::Strudel),
+            _ => Err(format!(
+                "unknown OpenVMM feature {value:?}; expected gdb, tpm, or strudel"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OpenvmmBuildParams {
     pub profile: CommonProfile,

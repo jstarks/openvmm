@@ -1463,6 +1463,33 @@ async fn boot_no_vmbus_windows(config: PetriVmBuilder<OpenVmmPetriBackend>) -> a
     Ok(())
 }
 
+#[cfg(feature = "strudel")]
+#[openvmm_test(uefi_x64(vhd(windows_datacenter_core_2022_x64_no_vmbus_prepped)))]
+async fn boot_no_vmbus_windows_strudel(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+) -> anyhow::Result<()> {
+    use vm_resource::IntoResource;
+
+    boot_no_vmbus_windows(
+        config
+            .with_no_hv()
+            .with_processor_topology(petri::ProcessorTopology {
+                vp_count: 1,
+                ..Default::default()
+            })
+            .modify_backend(|b| {
+                b.with_hypervisor(
+                    hypervisor_resources::StrudelHandle {
+                        sev_probe: false,
+                        snp_bootstrap: false,
+                    }
+                    .into_resource(),
+                )
+            }),
+    )
+    .await
+}
+
 async fn verify_consomme_dhcp_windows(
     sh: &pipette_client::shell::WindowsShell<'_>,
     driver: &DefaultDriver,

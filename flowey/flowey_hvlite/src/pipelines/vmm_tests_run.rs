@@ -75,6 +75,11 @@ pub struct VmmTestsRunCli {
     #[clap(long)]
     release: bool,
 
+    /// Additional Cargo features for the OpenVMM runtime (not backend selection).
+    /// Strudel also enables the opt-in Strudel test variants.
+    #[clap(long, value_delimiter = ',')]
+    openvmm_features: Vec<flowey_lib_hvlite::build_openvmm::OpenvmmFeature>,
+
     /// Build only, do not run
     #[clap(long)]
     build_only: bool,
@@ -141,6 +146,7 @@ struct CargoNextestListRequest<'a> {
     filter: &'a str,
     release: bool,
     include_ignored: bool,
+    strudel: bool,
 }
 
 struct RustSuite {
@@ -216,6 +222,7 @@ impl IntoPipeline for VmmTestsRunCli {
             verbose,
             install_missing_deps,
             release,
+            openvmm_features,
             build_only,
             copy_extras,
             skip_vhd_prompt,
@@ -289,6 +296,8 @@ impl IntoPipeline for VmmTestsRunCli {
             target: &target_str,
             filter: &filter,
             release,
+            strudel: openvmm_features
+                .contains(&flowey_lib_hvlite::build_openvmm::OpenvmmFeature::Strudel),
             // When using build-only mode, we need to enumerate tests that could be
             // run on any system so that we build all necessary dependencies. By default
             // petri marks incompatible tests as ignored.
@@ -346,6 +355,8 @@ impl IntoPipeline for VmmTestsRunCli {
                 filter: &nested_filter,
                 release,
                 include_ignored: true,
+                strudel: openvmm_features
+                    .contains(&flowey_lib_hvlite::build_openvmm::OpenvmmFeature::Strudel),
             })?;
             for suite in nested_suites.values() {
                 let output = query_test_binary_artifacts(suite)?;
@@ -548,6 +559,7 @@ impl IntoPipeline for VmmTestsRunCli {
                     test_content_dir,
                     selections: selections_from_resolved(filter, resolved, target_os),
                     release,
+                    openvmm_features: openvmm_features.into_iter().collect(),
                     build_only,
                     copy_extras,
                     custom_kernel_modules,
@@ -587,6 +599,7 @@ fn run_cargo_nextest_list<'a>(
         filter,
         release,
         include_ignored,
+        strudel,
     } = req;
 
     let target_os = target
@@ -631,6 +644,9 @@ fn run_cargo_nextest_list<'a>(
     ]);
     if release {
         cmd.arg("--release");
+    }
+    if strudel {
+        cmd.args(["--features", "strudel"]);
     }
     if include_ignored {
         cmd.args(["--run-ignored", "all"]);

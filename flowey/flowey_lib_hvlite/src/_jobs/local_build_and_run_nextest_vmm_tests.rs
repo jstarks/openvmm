@@ -68,6 +68,8 @@ flowey_request! {
         /// Release build instead of debug build
         pub release: bool,
 
+        pub openvmm_features: BTreeSet<crate::build_openvmm::OpenvmmFeature>,
+
         /// Whether to run the tests or just build and archive
         pub build_only: bool,
         /// Copy extras to output dir (symbols, etc)
@@ -138,6 +140,7 @@ impl SimpleFlowNode for Node {
             nextest_profile,
             petri_params,
             disable_secure_avic,
+            openvmm_features,
             repetitions,
             done,
         } = request;
@@ -308,7 +311,7 @@ impl SimpleFlowNode for Node {
                     target: CommonTriple::Custom(modify_and_validate_target(target)),
                     profile: CommonProfile::from_release(release),
                     // FIXME: this relies on openvmm default features
-                    features: [].into(),
+                    features: openvmm_features.clone(),
                 },
                 openvmm: v,
             });
@@ -609,6 +612,13 @@ impl SimpleFlowNode for Node {
             ctx.reqv(|v| crate::build_nextest_vmm_tests::Request {
                 target,
                 profile: CommonProfile::from_release(release),
+                features: if openvmm_features
+                    .contains(&crate::build_openvmm::OpenvmmFeature::Strudel)
+                {
+                    ["strudel"].into()
+                } else {
+                    Default::default()
+                },
                 build_mode: crate::build_nextest_vmm_tests::BuildNextestVmmTestsMode::Archive(v),
             })
         };

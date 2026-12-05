@@ -834,6 +834,7 @@ impl IntoPipeline for CheckinGatesCli {
                         }
                         .as_triple(),
                         profile: CommonProfile::from_release(release),
+                        features: Default::default(),
                         build_mode: BuildNextestVmmTestsMode::Archive(archive),
                     }
                 });
@@ -1086,6 +1087,7 @@ impl IntoPipeline for CheckinGatesCli {
                         }
                         .as_triple(),
                         profile: CommonProfile::from_release(release),
+                        features: Default::default(),
                         build_mode: BuildNextestVmmTestsMode::Archive(archive),
                     }
                 })
@@ -1097,6 +1099,7 @@ impl IntoPipeline for CheckinGatesCli {
                         }
                         .as_triple(),
                         profile: CommonProfile::from_release(release),
+                        features: Default::default(),
                         build_mode: BuildNextestVmmTestsMode::Archive(archive),
                     }
                 })

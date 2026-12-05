@@ -54,6 +54,8 @@ flowey_request! {
         pub target: target_lexicon::Triple,
         /// Build and run VMM tests with the specified cargo profile
         pub profile: CommonProfile,
+        /// Optional features for the test package.
+        pub features: flowey_lib_common::run_cargo_build::CargoFeatureSet,
         /// Build mode to use when building the nextest VMM tests
         pub build_mode: BuildNextestVmmTestsMode,
     }
@@ -99,6 +101,7 @@ impl FlowNode for Node {
         for Request {
             target,
             profile,
+            features,
             build_mode,
         } in requests
         {
@@ -129,7 +132,7 @@ impl FlowNode for Node {
                     packages: ReadVar::from_static(TestPackages::Crates {
                         crates: vec!["vmm_tests".into()],
                     }),
-                    features: Default::default(),
+                    features,
                     no_default_features: false,
                     target: target.clone(),
                     profile: profile.into(),

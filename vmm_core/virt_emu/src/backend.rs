@@ -39,6 +39,9 @@ use x86_system::mmu::translate::RunError;
 use x86_system::mmu::translate::io::IoReply;
 use x86_system::{Config, EventDiagnostic, Injection, State, Tables, WordAccess};
 
+#[cfg(feature = "flight-recorder")]
+#[path = "backend_flight.rs"]
+mod flight;
 #[cfg(feature = "perf")]
 #[path = "backend_perf.rs"]
 pub mod perf;
@@ -1204,6 +1207,8 @@ impl EmuProcessor<'_> {
                     return Err(dev.fatal_error(Box::new(Error::DecodeCompletion)));
                 }
                 Err(RunError::NativeCompilation(reason)) => {
+                    #[cfg(feature = "flight-recorder")]
+                    flight::dump(core, vp.index());
                     return Err(dev.fatal_error(Box::new(Error::NativeCompilation {
                         rip: core.cpu().rip,
                         instruction: core
@@ -1372,6 +1377,8 @@ impl EmuProcessor<'_> {
                     endpoint.waiting.store(false, Ordering::Release);
                 }
                 BatchStop::Stopped(reason) => {
+                    #[cfg(feature = "flight-recorder")]
+                    flight::dump(core, vp.index());
                     tracing::warn!(state = ?core.state(), ?reason, "emulated CPU stopped");
                     return Err(dev.fatal_error(Box::new(Error::Cpu {
                         rip: core.cpu().rip,
@@ -1462,6 +1469,8 @@ impl EmuStateAccess<'_> {
             #[cfg(not(all(feature = "native-jit", any(target_os = "linux", windows))))]
             Machine::new_with_backend(image, self.state.backend)
         }?;
+        #[cfg(feature = "flight-recorder")]
+        flight::enable(&mut core)?;
         core.set_svm_exit_stop(self.state.svm_exit_checkpoint);
         let endpoint = self.control.vp(self.state.index).expect("bound VP index");
         core.set_vp_control(endpoint.remote.clone());

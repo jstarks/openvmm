@@ -120,8 +120,8 @@ impl VhostUserDeviceServer {
         let result = self.handle_connection(driver, &socket).await;
         self.control.reset();
         self.stop_all_queues().await;
-        self.device.reset().await;
-        result
+        let reset = self.device.reset().await;
+        result.and(reset)
     }
 
     /// Handle a single client connection's message loop.
@@ -181,6 +181,7 @@ impl VhostUserDeviceServer {
                     VhostUserRequestCode::SET_FEATURES
                         | VhostUserRequestCode::SET_PROTOCOL_FEATURES
                         | VhostUserRequestCode::SET_BACKEND_REQ_FD
+                        | VhostUserRequestCode::RESET_DEVICE
                 ) {
                     // Without a NACK the frontend would continue using features
                     // the device rejected. End the session instead.
@@ -549,8 +550,19 @@ impl VhostUserDeviceServer {
 
             VhostUserRequestCode::RESET_DEVICE => {
                 self.control.reset();
-                self.stop_all_queues().await;
-                self.device.reset().await;
+                for (idx, queue) in state.queues.iter_mut().enumerate() {
+                    if let Some(saved) = stop_queue(&mut *self.device, idx as u16).await {
+                        queue.set_inactive_with_state(saved);
+                    } else {
+                        queue.set_inactive();
+                    }
+                    queue.set_stopped();
+                }
+                self.device.reset().await?;
+                anyhow::ensure!(
+                    !self.control.needs_reset(),
+                    "device still needs reset after queue shutdown and reset"
+                );
                 state.reset(&self.device.traits());
                 maybe_ack(socket, hdr, state).await?;
             }
@@ -850,6 +862,8 @@ mod tests {
         started_queues: Vec<u16>,
         stopped_queues: Vec<u16>,
         revision: virtio::ConfigRevision,
+        reject_next_reset: bool,
+        stop_state: QueueState,
     }
 
     impl MockDevice {
@@ -865,6 +879,8 @@ mod tests {
                 started_queues: Vec::new(),
                 stopped_queues: Vec::new(),
                 revision: virtio::ConfigRevision::FIXED,
+                reject_next_reset: false,
+                stop_state: QueueState::default(),
             }
         }
     }
@@ -902,16 +918,92 @@ mod tests {
 
         async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
             self.stopped_queues.push(idx);
-            Some(QueueState {
-                avail_index: 0,
-                used_index: 0,
-            })
+            Some(self.stop_state)
         }
 
-        async fn reset(&mut self) {
+        async fn reset(&mut self) -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !std::mem::take(&mut self.reject_next_reset),
+                "injected reset failure"
+            );
             self.started_queues.clear();
             self.stopped_queues.clear();
+            Ok(())
         }
+    }
+
+    #[async_test]
+    async fn failed_reset_preserves_stopped_queue_state(driver: DefaultDriver) {
+        let mut device = MockDevice::new();
+        device.reject_next_reset = true;
+        device.started_queues.push(0);
+        device.stop_state = QueueState {
+            avail_index: 100,
+            used_index: 77,
+        };
+        let mut state = ConnectionState::new(&device.traits);
+        state.protocol_features = supported_protocol_features();
+        state.protocol_negotiated = true;
+        state.queues[0].set_kick(None);
+        state.queues[0].set_active();
+        state.notify_pending = true;
+        let mut server =
+            VhostUserDeviceServer::new(Box::new(device), VirtioDeviceControl::new()).unwrap();
+        let (frontend, backend) = socket_pair();
+        let frontend = VhostUserSocket::new(PolledSocket::new(&driver, frontend).unwrap());
+        let backend = VhostUserSocket::new(PolledSocket::new(&driver, backend).unwrap());
+        let (requests, channel) = socket_pair();
+        let requests = VhostUserSocket::new(PolledSocket::new(&driver, requests).unwrap());
+        state.backend_req = Some(VhostUserSocket::new(
+            PolledSocket::new(&driver, channel).unwrap(),
+        ));
+        let error = server
+            .dispatch_message(
+                &driver,
+                &backend,
+                &mut state,
+                &VhostUserMsgHeader {
+                    request: VhostUserRequestCode::RESET_DEVICE.0,
+                    flags: VHOST_USER_FLAG_VERSION,
+                    size: 0,
+                },
+                &mut [],
+                Vec::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected reset failure");
+        assert!(!state.queues[0].is_active());
+        assert!(!state.queues[0].is_started());
+        state.flush_config_notification().await.unwrap();
+        let mut receiver = ScmReceiver::new(VHOST_USER_MAX_FDS);
+        assert!(
+            requests
+                .try_recv_message_start(&mut receiver)
+                .unwrap()
+                .is_none()
+        );
+        let mut payload = VhostUserVringState { index: 0, num: 0 }.as_bytes().to_vec();
+        server
+            .dispatch_message(
+                &driver,
+                &backend,
+                &mut state,
+                &VhostUserMsgHeader {
+                    request: VhostUserRequestCode::GET_VRING_BASE.0,
+                    flags: VHOST_USER_FLAG_VERSION,
+                    size: payload.len() as u32,
+                },
+                &mut payload,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let (_, payload, _) = frontend.recv_message(&mut receiver).await.unwrap();
+        assert_eq!(
+            VhostUserVringState::read_from_bytes(&payload).unwrap().num,
+            100
+        );
     }
 
     #[test]
@@ -1452,7 +1544,7 @@ mod tests {
                 VirtioDevice::stop_queue(&mut self.inner, idx).await
             }
 
-            async fn reset(&mut self) {
+            async fn reset(&mut self) -> anyhow::Result<()> {
                 self.log.lock().push("reset");
                 VirtioDevice::reset(&mut self.inner).await
             }

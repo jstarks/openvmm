@@ -257,7 +257,13 @@ impl DeviceTask {
         // stop_queue as well as by the device reset hook.
         self.control.reset();
         self.stop_all_queues().await;
-        self.device.reset().await;
+        if let Err(err) = self.device.reset().await {
+            tracelimit::error_ratelimited!(
+                error = &*err as &dyn std::error::Error,
+                "virtio device reset failed"
+            );
+            self.control.request_reset();
+        }
     }
 
     async fn stop_all_queues(&mut self) {

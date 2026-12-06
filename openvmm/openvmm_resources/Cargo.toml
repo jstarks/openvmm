@@ -20,6 +20,7 @@ virt_mshv = ["dep:virt_mshv"]
 virt_kvm = ["dep:virt_kvm"]
 strudel = ["dep:virt_emu"]
 strudel-flight-recorder = ["strudel", "virt_emu/flight-recorder"]
+strudel-tlb-stats = ["strudel", "virt_emu/tlb-stats"]
 
 # Enable building with WHP support.
 virt_whp = ["openvmm_core/virt_whp", "dep:virt_whp"]

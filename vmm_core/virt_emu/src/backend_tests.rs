@@ -1211,6 +1211,12 @@ async fn lowering_cr8_delivers_masked_self_ipi_before_the_following_instruction(
     let deliveries = format!("delivered: {:?}", vp.apic_diagnostics().unwrap().delivered);
     let snapshot = inspect::inspect("apic_diagnostics", &mut vp).results();
     assert!(snapshot.to_string().contains(&deliveries), "{snapshot}");
+    #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
+    {
+        let counters = format!("{:?}", vp.native_diagnostics().unwrap());
+        let snapshot = inspect::inspect("native_diagnostics", &mut vp).results();
+        assert!(snapshot.to_string().contains(&counters), "{snapshot}");
+    }
     assert_eq!(vp.access_state(Vtl::Vtl0).registers().unwrap(), current);
 }
 

@@ -1037,6 +1037,12 @@ impl inspect::InspectMut for EmuProcessor<'_> {
             #[cfg(feature = "flight-recorder")]
             flight::dump_on_inspect(core, self.state.index.index());
 
+            #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
+            response.field(
+                "native_diagnostics",
+                inspect::AsDebug(core.native_diagnostics()),
+            );
+
             response
                 .field("cpu_state", inspect::AsDebug(core.state()))
                 .field(

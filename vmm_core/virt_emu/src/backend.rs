@@ -1795,10 +1795,25 @@ impl AccessVpState for EmuStateAccess<'_> {
         }
         Ok(())
     }
+    fn virtual_msrs(&mut self) -> Result<vp::VirtualMsrs, Error> {
+        let entry = self.system()?.entry;
+        Ok(vp::VirtualMsrs {
+            kernel_gs_base: entry.kernel_gs_base,
+            sysenter_cs: entry.sysenter_cs,
+            sysenter_eip: entry.sysenter_eip,
+            sysenter_esp: entry.sysenter_esp,
+            star: entry.star,
+            lstar: entry.lstar,
+            cstar: entry.cstar,
+            sfmask: entry.sfmask,
+        })
+    }
+    fn set_virtual_msrs(&mut self, _value: &vp::VirtualMsrs) -> Result<(), Error> {
+        Err(Error::Profile("set_virtual_msrs"))
+    }
     unsupported_state! {
         (xsave, set_xsave, vp::Xsave), (apic, set_apic, vp::Apic),
         (xcr, set_xcr, vp::Xcr0), (xss, set_xss, vp::Xss),
-        (virtual_msrs, set_virtual_msrs, vp::VirtualMsrs),
         (debug_regs, set_debug_regs, vp::DebugRegisters),
         (tsc, set_tsc, vp::Tsc), (cet, set_cet, vp::Cet),
         (cet_ss, set_cet_ss, vp::CetSs), (tsc_aux, set_tsc_aux, vp::TscAux),

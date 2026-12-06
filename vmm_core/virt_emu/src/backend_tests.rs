@@ -2033,6 +2033,67 @@ async fn entry_forms_retire_through_real_vp_and_preserve_the_call_push(driver: D
 }
 
 #[async_test]
+async fn virtual_msr_inspection_reports_guest_writes_without_allowing_mutation(
+    driver: DefaultDriver,
+) {
+    let expected = virt::vp::VirtualMsrs {
+        kernel_gs_base: 0xffff_8000_1122_3344,
+        sysenter_cs: 0x10,
+        sysenter_eip: 0x090a_0b0c,
+        sysenter_esp: 0x0d0e_0f00,
+        star: 0x0023_0010_0000_0000,
+        lstar: 0xffff_8000_0102_0304,
+        cstar: 0xffff_8000_0506_0708,
+        sfmask: 0x4700,
+    };
+    let mut code = Vec::new();
+    for (msr, value) in [
+        (0xc000_0102u32, expected.kernel_gs_base),
+        (0x174, expected.sysenter_cs),
+        (0x175, expected.sysenter_esp),
+        (0x176, expected.sysenter_eip),
+        (0xc000_0081, expected.star),
+        (0xc000_0082, expected.lstar),
+        (0xc000_0083, expected.cstar),
+        (0xc000_0084, expected.sfmask),
+    ] {
+        code.push(0xb9);
+        code.extend_from_slice(&msr.to_le_bytes());
+        code.push(0xb8);
+        code.extend_from_slice(&(value as u32).to_le_bytes());
+        code.push(0xba);
+        code.extend_from_slice(&((value >> 32) as u32).to_le_bytes());
+        code.extend_from_slice(&[0x0f, 0x30]);
+    }
+    let (mut bytes, owned) = fixture();
+    bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
+    let (_, mut binder, _memory, _keeper) = build(&driver, &bytes).await;
+    let mut vp = binder.bind().unwrap();
+    let initial = long_mode_registers(
+        owned.core.cpu,
+        super::shared_mmu_tests::config(),
+        owned.tables,
+        77,
+    );
+    vp.access_state(Vtl::Vtl0).set_registers(&initial).unwrap();
+    vp.set_execution_checkpoint(Some(CODE + code.len() as u64))
+        .unwrap();
+    let devices = Devices::new();
+    let stop = StopVpSource::new();
+    assert!(matches!(
+        vp.run_vp_counted(stop.checker(), &devices).await,
+        Err(VpHaltReason::PowerOff)
+    ));
+    assert_eq!(vp.access_state(Vtl::Vtl0).virtual_msrs().unwrap(), expected);
+    assert!(
+        vp.access_state(Vtl::Vtl0)
+            .set_virtual_msrs(&expected)
+            .is_err()
+    );
+    assert!(vp.access_state(Vtl::Vtl2).virtual_msrs().is_err());
+}
+
+#[async_test]
 async fn loader_system_import_orders_roundtrip_and_lock_after_run(driver: DefaultDriver) {
     use virt::vp::{Mtrrs, Pat};
     use x86_system::arch::system::{DEFAULT_PAT, FIXED_WB};

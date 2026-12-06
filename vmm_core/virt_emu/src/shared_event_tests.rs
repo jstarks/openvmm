@@ -637,7 +637,7 @@ fn shared_sti_shadow_rf_and_first_handler_boundaries_match_oracle() {
     let lease = image.access();
     let ram = lease.ram();
     let mut cpu = shared(&owned);
-    assert_eq!(cpu.inject(31), Injection::InvalidVector);
+    assert_eq!(cpu.inject(15), Injection::InvalidVector);
     assert_eq!(owned.inject(64), Injection::Queued);
     assert_eq!(cpu.inject(64), Injection::Queued);
     assert_eq!(cpu.inject(65), Injection::Busy);

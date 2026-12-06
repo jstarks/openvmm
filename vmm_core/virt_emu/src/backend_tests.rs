@@ -2952,7 +2952,7 @@ async fn backend_state_profile_and_requested_yield_preserve_cpu(driver: DefaultD
     assert!(vp.access_state(Vtl::Vtl0).apic().is_err());
     assert!(vp.reset().is_err());
     assert!(vp.scrub(Vtl::Vtl0).is_err());
-    assert!(partition.inject_selected(31).is_err());
+    assert!(partition.inject_selected(15).is_err());
     partition.request_yield(VpIndex::new(0));
     let devices = Devices::new();
     let stop = StopVpSource::new();

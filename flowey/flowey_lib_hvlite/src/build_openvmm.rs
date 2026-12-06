@@ -16,6 +16,7 @@ pub enum OpenvmmFeature {
     Tpm,
     Strudel,
     StrudelFlightRecorder,
+    StrudelTlbStats,
 }
 
 impl std::str::FromStr for OpenvmmFeature {
@@ -27,8 +28,9 @@ impl std::str::FromStr for OpenvmmFeature {
             "tpm" => Ok(Self::Tpm),
             "strudel" => Ok(Self::Strudel),
             "strudel-flight-recorder" => Ok(Self::StrudelFlightRecorder),
+            "strudel-tlb-stats" => Ok(Self::StrudelTlbStats),
             _ => Err(format!(
-                "unknown OpenVMM feature {value:?}; expected gdb, tpm, strudel, or strudel-flight-recorder"
+                "unknown OpenVMM feature {value:?}; expected gdb, tpm, strudel, strudel-flight-recorder, or strudel-tlb-stats"
             )),
         }
     }
@@ -126,6 +128,7 @@ impl FlowNode for Node {
                                 OpenvmmFeature::Tpm => "tpm",
                                 OpenvmmFeature::Strudel => "strudel",
                                 OpenvmmFeature::StrudelFlightRecorder => "strudel-flight-recorder",
+                                OpenvmmFeature::StrudelTlbStats => "strudel-tlb-stats",
                             }
                             .into()
                         })

@@ -1473,6 +1473,16 @@ async fn boot_no_vmbus_windows_strudel(
     boot_no_vmbus_windows(
         config
             .with_no_hv()
+            .with_host_log_levels(petri::OpenvmmLogConfig::Custom(
+                [
+                    (
+                        "OPENVMM_LOG".into(),
+                        "debug,hyper_util=info,chipset::cmos_rtc=info".into(),
+                    ),
+                    ("OPENVMM_SHOW_SPANS".into(), "false".into()),
+                ]
+                .into(),
+            ))
             .with_processor_topology(petri::ProcessorTopology {
                 vp_count: 1,
                 ..Default::default()

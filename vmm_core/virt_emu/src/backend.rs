@@ -1040,6 +1040,18 @@ impl inspect::InspectMut for EmuProcessor<'_> {
             response
                 .field("cpu_state", inspect::AsDebug(core.state()))
                 .field(
+                    "decode_diagnostics",
+                    inspect::AsDebug(core.decode_diagnostics()),
+                )
+                .field(
+                    "code_preparation",
+                    inspect::AsDebug(self.state.code_preparation),
+                )
+                .field(
+                    "apic_diagnostics",
+                    inspect::AsDebug(self.apic_diagnostics()),
+                )
+                .field(
                     "instruction",
                     core.describe_instruction(&self.ram.access().ram()),
                 )

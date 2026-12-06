@@ -1208,6 +1208,10 @@ async fn lowering_cr8_delivers_masked_self_ipi_before_the_following_instruction(
         (next, initial.r11, 0)
     );
     assert_eq!(vp.apic_diagnostics().unwrap().delivered, [(0xe0, 1)]);
+    let deliveries = format!("delivered: {:?}", vp.apic_diagnostics().unwrap().delivered);
+    let snapshot = inspect::inspect("apic_diagnostics", &mut vp).results();
+    assert!(snapshot.to_string().contains(&deliveries), "{snapshot}");
+    assert_eq!(vp.access_state(Vtl::Vtl0).registers().unwrap(), current);
 }
 
 #[async_test]

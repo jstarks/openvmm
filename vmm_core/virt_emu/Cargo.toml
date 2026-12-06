@@ -52,6 +52,7 @@ smallvec.workspace = true
 sparse_mmap = { workspace = true, optional = true }
 
 [dev-dependencies]
+inspect = { workspace = true, features = ["initiate"] }
 sha2.workspace = true
 strudel = { workspace = true, features = ["test-support"] }
 x86_decode.workspace = true

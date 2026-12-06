@@ -507,6 +507,14 @@ impl<R: PhysicalRam> PhysicalRam for NativeRam<'_, R> {
     fn barrier(&self) {
         self.inner.barrier();
     }
+    fn atomic_unaligned(
+        &self,
+        address: u64,
+        width: u8,
+        operation: AtomicOperation,
+    ) -> Result<AtomicResult, physical::CopyError<Self::Error>> {
+        self.inner.atomic_unaligned(address, width, operation)
+    }
 }
 
 #[cfg(test)]
@@ -568,6 +576,45 @@ mod tests {
             _ => panic!("invalid test width"),
         }
         .unwrap();
+    }
+
+    struct PairFallback<'a, R> {
+        ram: &'a R,
+        conflict: std::sync::atomic::AtomicBool,
+    }
+
+    impl<R: PhysicalRam> PhysicalRam for PairFallback<'_, R> {
+        type Error = R::Error;
+        fn code_token(&self, a: u64, n: u8) -> Option<&CodeToken> {
+            self.ram.code_token(a, n)
+        }
+        fn read<const N: usize>(&self, a: u64) -> Result<[u8; N], Self::Error> {
+            self.ram.read(a)
+        }
+        fn write<const N: usize>(&self, a: u64, v: [u8; N]) -> Result<(), Self::Error> {
+            self.ram.write(a, v)
+        }
+        fn read_bytes(&self, a: u64, b: &mut [u8]) -> Result<(), physical::CopyError<Self::Error>> {
+            self.ram.read_bytes(a, b)
+        }
+        fn write_bytes(&self, a: u64, b: &[u8]) -> Result<(), physical::CopyError<Self::Error>> {
+            self.ram.write_bytes(a, b)
+        }
+        fn atomic(
+            &self,
+            a: u64,
+            n: u8,
+            op: AtomicOperation,
+        ) -> Result<AtomicResult, physical::CopyError<Self::Error>> {
+            if self.conflict.swap(false, Ordering::SeqCst) {
+                self.ram.write(6, 0x180u32.to_le_bytes()).unwrap();
+                self.ram.write(15, [0xee]).unwrap();
+            }
+            self.ram.atomic(a, n, op)
+        }
+        fn barrier(&self) {
+            self.ram.barrier()
+        }
     }
 
     #[test]
@@ -659,13 +706,30 @@ mod tests {
 
     #[test]
     fn exact_width_atomics_return_operand_or_flags_and_frame_neighbors() {
+        atomic_matrix(false, false);
+    }
+
+    #[test]
+    fn single_page_unaligned_atomics_preserve_results_and_neighbors() {
+        atomic_matrix(true, false);
+        atomic_matrix(true, true);
+    }
+
+    fn atomic_matrix(unaligned: bool, pair_only: bool) {
+        // xtask-fmt allow-target-arch cpu-intrinsic
+        let native_pair_only = cfg!(target_arch = "aarch64");
         for (width, operand_width) in [
             (1u8, Width::Byte),
             (2, Width::Word),
             (4, Width::Dword),
             (8, Width::Qword),
         ] {
-            for address in [0, 8 - u64::from(width), 4096 - u64::from(width)] {
+            let addresses = if unaligned {
+                vec![1, 3, 6, 7, 14, 62, 4096 - u64::from(width)]
+            } else {
+                vec![0, 8 - u64::from(width), 4096 - u64::from(width)]
+            };
+            for address in addresses {
                 let mut operations = vec![
                     AtomicOperation::CompareExchange {
                         expected: 0x5a,
@@ -747,11 +811,30 @@ mod tests {
                             unreachable!("pair operations are outside the scalar atomic matrix")
                         }
                     };
-                    assert_eq!(
-                        ram.atomic(address, width, operation).unwrap(),
-                        result,
-                        "{width}/{address}/{operation:?}"
-                    );
+                    let outcome = if unaligned {
+                        if pair_only {
+                            PairFallback {
+                                ram: &ram,
+                                conflict: false.into(),
+                            }
+                            .atomic_unaligned(address, width, operation)
+                        } else {
+                            ram.atomic_unaligned(address, width, operation)
+                        }
+                    } else {
+                        ram.atomic(address, width, operation)
+                    };
+                    if unaligned
+                        && (pair_only || native_pair_only)
+                        && (address & 15) + u64::from(width) > 16
+                    {
+                        let error = outcome.unwrap_err();
+                        assert_eq!(error.completed, 0);
+                        assert!(matches!(error.kind, CopyErrorKind::InvalidAccess));
+                        assert_eq!(memory.read_plain::<[u8; 4096]>(0).unwrap(), before);
+                        continue;
+                    }
+                    assert_eq!(outcome.unwrap(), result, "{width}/{address}/{operation:?}");
                     before[address as usize..address as usize + usize::from(width)]
                         .copy_from_slice(&expected.to_le_bytes()[..usize::from(width)]);
                     let mut after = [0; 4096];
@@ -797,6 +880,46 @@ mod tests {
                 expected[1]
             );
         }
+    }
+
+    #[test]
+    fn unaligned_pair_cas_recomputes_after_contention_and_rejects_page_crossings() {
+        let memory = fixture();
+        let access = memory.partition.access();
+        let ram = access.ram();
+        memory.write_at(0, &[0xa5; 32]).unwrap();
+        write(&ram, 6, 4, 0x80);
+        let fallback = PairFallback {
+            ram: &ram,
+            conflict: true.into(),
+        };
+        let op = AtomicOperation::Integer {
+            operation: integer::Operation::And,
+            source: 0xffff_ff7f,
+            flags: 0x40246,
+        };
+        let error = fallback.atomic_unaligned(6, 4, op).unwrap_err();
+        assert_eq!(error.completed, 0);
+        assert!(matches!(error.kind, CopyErrorKind::Contended));
+        assert_eq!(read(&ram, 6, 4), 0x180);
+        assert_eq!(
+            fallback.atomic_unaligned(6, 4, op).unwrap(),
+            AtomicResult::Flags(0x40206)
+        );
+        assert_eq!(read(&ram, 6, 4), 0x100);
+        assert_eq!(read(&ram, 15, 1), 0xee);
+        let mut expected = [0xa5; 32];
+        expected[6..10].copy_from_slice(&0x100u32.to_le_bytes());
+        expected[15] = 0xee;
+        assert_eq!(memory.read_plain::<[u8; 32]>(0).unwrap(), expected);
+        for (address, width) in [(4095, 2), (4094, 4), (4092, 8)] {
+            let error = ram
+                .atomic_unaligned(address, width, AtomicOperation::Exchange { replacement: 0 })
+                .unwrap_err();
+            assert_eq!(error.completed, 0);
+            assert!(matches!(error.kind, CopyErrorKind::InvalidAccess));
+        }
+        assert_eq!(memory.read_plain::<[u8; 32]>(0).unwrap(), expected);
     }
 
     #[test]
@@ -890,6 +1013,17 @@ mod tests {
             let error = ram.atomic(address, width, operation).unwrap_err();
             assert_eq!(error.completed, 0);
             assert!(matches!(error.kind, CopyErrorKind::InvalidAccess));
+            if address == 0 {
+                assert!(ram.atomic_unaligned(address, width, operation).is_err());
+                assert!(
+                    PairFallback {
+                        ram: &ram,
+                        conflict: false.into()
+                    }
+                    .atomic_unaligned(address, width, operation)
+                    .is_err()
+                );
+            }
         }
         assert!(ram.atomic(4096, 8, exchange).is_err());
         assert_eq!(memory.read_plain::<[u8; 32]>(0).unwrap(), [0x5a; 32]);
@@ -1261,6 +1395,49 @@ mod tests {
         assert_eq!(memory.read_plain::<u8>(3).unwrap(), 0);
         assert_eq!(memory.read_plain::<u8>(18).unwrap(), 0);
         assert_eq!(memory.read_plain::<u8>(32).unwrap(), 0);
+    }
+
+    #[test]
+    fn unaligned_pair_cas_requires_a_complete_contiguous_writable_envelope() {
+        for layout in 0..3 {
+            let memory = fixture();
+            memory.write_at(0, &[0xa5; 64]).unwrap();
+            memory.partition.unmap_range(0, 4096).unwrap();
+            let pointer = memory.as_ptr().cast::<u8>();
+            // SAFETY: all mapped subranges borrow the owner's live reservation.
+            unsafe {
+                let split = if layout == 0 { 12 } else { 8 };
+                memory
+                    .partition
+                    .map_range(pointer, split, 0, true, true)
+                    .unwrap();
+                if layout != 1 {
+                    let offset = if layout == 0 { 12 } else { 24 };
+                    memory
+                        .partition
+                        .map_range(
+                            pointer.add(offset),
+                            16 - split,
+                            split as u64,
+                            layout != 0,
+                            true,
+                        )
+                        .unwrap();
+                }
+            }
+            let access = memory.partition.access();
+            let ram = access.ram();
+            let fallback = PairFallback {
+                ram: &ram,
+                conflict: false.into(),
+            };
+            let error = fallback
+                .atomic_unaligned(6, 4, AtomicOperation::Exchange { replacement: 0 })
+                .unwrap_err();
+            assert_eq!(error.completed, 0);
+            assert!(matches!(error.kind, CopyErrorKind::Memory(_)));
+            assert_eq!(memory.read_plain::<[u8; 64]>(0).unwrap(), [0xa5; 64]);
+        }
     }
 
     #[test]

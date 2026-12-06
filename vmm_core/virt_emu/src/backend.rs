@@ -1034,6 +1034,9 @@ impl inspect::InspectMut for EmuProcessor<'_> {
                 self.state.timer.fired.load(Ordering::Acquire),
             );
         if let CpuLifecycle::Ready(core) = &self.state.cpu {
+            #[cfg(feature = "flight-recorder")]
+            flight::dump_on_inspect(core, self.state.index.index());
+
             response
                 .field("cpu_state", inspect::AsDebug(core.state()))
                 .field(

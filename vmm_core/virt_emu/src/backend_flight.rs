@@ -4,7 +4,9 @@
 //! Diagnostic-only opt-in: build OpenVMM with `strudel-flight-recorder`, set
 //! `STRUDEL_FLIGHT_RECORDER` to a power-of-two record capacity and
 //! `STRUDEL_FLIGHT_RECORDER_PATH` to an output base path. Fatal stops write
-//! `<base>.vp<index>.log` once; normal execution does not emit history.
+//! `<base>.vp<index>.log` once. VP inspection writes
+//! `<base>.vp<index>.inspect.log` once to diagnose nonfatal stalls.
+//! Normal execution does not emit history.
 
 use super::Error;
 use std::io::Write;
@@ -26,6 +28,14 @@ pub(super) fn enable(core: &mut Machine) -> Result<(), Error> {
 }
 
 pub(super) fn dump(core: &Machine, index: u32) {
+    dump_to(core, index, "log");
+}
+
+pub(super) fn dump_on_inspect(core: &Machine, index: u32) {
+    dump_to(core, index, "inspect.log");
+}
+
+fn dump_to(core: &Machine, index: u32, suffix: &str) {
     let Some(path) = std::env::var_os("STRUDEL_FLIGHT_RECORDER_PATH") else {
         return;
     };
@@ -34,7 +44,7 @@ pub(super) fn dump(core: &Machine, index: u32) {
         return;
     }
     let mut path = std::path::PathBuf::from(path);
-    path.set_extension(format!("vp{index}.log"));
+    path.set_extension(format!("vp{index}.{suffix}"));
     let result = (|| -> std::io::Result<()> {
         let file = std::fs::OpenOptions::new()
             .write(true)

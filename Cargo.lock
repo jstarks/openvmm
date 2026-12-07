@@ -8782,6 +8782,7 @@ dependencies = [
  "getrandom 0.4.2",
  "rustc_apfloat",
  "strudel-native",
+ "tracing",
  "vstd",
 ]
 
@@ -8791,7 +8792,6 @@ version = "0.1.0"
 dependencies = [
  "iced-x86",
  "strudel-core",
- "tracing",
 ]
 
 [[package]]

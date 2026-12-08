@@ -1488,6 +1488,7 @@ async fn boot_no_vmbus_windows_strudel_with_vps(
 
     boot_no_vmbus_windows(
         config
+            .with_watchdog_timeout(Some(Duration::from_secs(900)))
             .with_no_hv()
             .with_host_log_levels(petri::OpenvmmLogConfig::Custom(
                 [

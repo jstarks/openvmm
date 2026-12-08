@@ -692,6 +692,9 @@ impl EmuHypervisor {
                 if architectural_apic && function == 0x8000_0001 {
                     values[3] |= 1 << 9;
                 }
+                if architectural_apic && function == 6 {
+                    values[0] |= x86_system::arch::profile::ARAT;
+                }
                 values
             },
         )?;

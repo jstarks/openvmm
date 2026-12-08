@@ -1304,6 +1304,12 @@ async fn lowering_cr8_delivers_masked_self_ipi_before_the_following_instruction(
 
 #[async_test]
 async fn owned_lapic_timer_interrupts_running_guest_independently(_driver: DefaultDriver) {
+    check_lapic_timer_interrupts_running_guest(strudel::Backend::Interpreter).await;
+    #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
+    check_lapic_timer_interrupts_running_guest(strudel::Backend::Native).await;
+}
+
+async fn check_lapic_timer_interrupts_running_guest(_backend: strudel::Backend) {
     let (_thread, driver) = pal_async::DefaultPool::spawn_on_thread("emu-timer");
     let (mut bytes, owned) = fixture();
     bytes[0x4100..0x4108].copy_from_slice(&0xfee0_0007u64.to_le_bytes());
@@ -1328,6 +1334,10 @@ async fn owned_lapic_timer_interrupts_running_guest_independently(_driver: Defau
         build_profile(&driver, &bytes, VmTime::from_100ns(0), true).await;
     binder.set_observed_for_test(false);
     let mut vp = binder.bind().unwrap();
+    #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
+    if _backend == strudel::Backend::Native {
+        vp.enable_native_jit().unwrap();
+    }
     let mut initial = long_mode_registers(
         owned.core.cpu,
         super::shared_mmu_tests::config(),
@@ -1387,6 +1397,12 @@ async fn owned_lapic_timer_interrupts_running_guest_independently(_driver: Defau
 async fn owned_lapic_programmed_timer_wakes_real_hlt_and_level_msi_requires_real_eoi(
     _driver: DefaultDriver,
 ) {
+    check_lapic_timer_hlt(strudel::Backend::Interpreter).await;
+    #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
+    check_lapic_timer_hlt(strudel::Backend::Native).await;
+}
+
+async fn check_lapic_timer_hlt(_backend: strudel::Backend) {
     let (_thread, driver) = pal_async::DefaultPool::spawn_on_thread("emu-hlt-timer");
     let (mut bytes, owned) = fixture();
     bytes[0x4100..0x4108].copy_from_slice(&0xfee0_0007u64.to_le_bytes());
@@ -1424,6 +1440,10 @@ async fn owned_lapic_programmed_timer_wakes_real_hlt_and_level_msi_requires_real
         build_profile(&driver, &bytes, VmTime::from_100ns(0), true).await;
     binder.set_observed_for_test(false);
     let mut vp = binder.bind().unwrap();
+    #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
+    if _backend == strudel::Backend::Native {
+        vp.enable_native_jit().unwrap();
+    }
     let mut registers = long_mode_registers(
         owned.core.cpu,
         super::shared_mmu_tests::config(),

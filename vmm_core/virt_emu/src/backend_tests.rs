@@ -1423,12 +1423,13 @@ async fn check_lapic_timer_hlt(_backend: strudel::Backend) {
     store_apic(&mut code, 0x320, 0x200e0);
     store_apic(&mut code, 0x380, 1_000_000);
     store_apic(&mut code, 0x320, 0xe0);
-    store_apic(&mut code, 0x3e0, 11);
+    store_apic(&mut code, 0x3e0, 10);
     code.push(0xf4);
     code.push(0x90);
     let after_timer = CODE + code.len() as u64;
     code.push(0x90);
     code.push(0xfa);
+    store_apic(&mut code, 0x3e0, 11);
     store_apic(&mut code, 0x380, 1_000_000);
     let after_rearm = CODE + code.len() as u64;
     code.extend_from_slice(&[0x8b, 0x87, 0x70, 0x02, 0, 0]);

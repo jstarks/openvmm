@@ -442,9 +442,7 @@ impl<R: PhysicalRam> PhysicalRam for NativeRam<'_, R> {
         // SAFETY: this wrapper only holds ram_ranges' CPU RAM view under the
         // same mapping lease. Its direct pages support native atomics; retain
         // its write-watch restriction instead of requalifying the mapping.
-        Some(unsafe {
-            physical::DirectPage::new(page.as_ptr(), page.writable()).with_native_atomics()
-        })
+        Some(unsafe { physical::DirectPage::new(page.as_ptr(), page.writable()) })
     }
 
     fn code_domain(&self) -> Option<&physical::CodeDomain> {

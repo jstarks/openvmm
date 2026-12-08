@@ -992,6 +992,88 @@ async fn build_vps(
 
 #[cfg(all(feature = "direct-ram", target_os = "linux", guest_is_native))]
 #[async_test]
+async fn lowest_priority_msi_with_unique_logical_destination_works_with_multiple_vps(
+    driver: DefaultDriver,
+) {
+    let (mut bytes, owned) = fixture();
+    bytes[0x4100..0x4108].copy_from_slice(&0xfee0_0007u64.to_le_bytes());
+    let gate = 0x0001_8e00_0008_2000u64;
+    bytes[0xa600..0xa608].copy_from_slice(&gate.to_le_bytes()); // vector 96
+    bytes[0xa608..0xa610].fill(0);
+    let mut handler = vec![0x41, 0xff, 0xc2]; // inc r10d
+    store_apic(&mut handler, 0xb0, 0);
+    handler.extend_from_slice(&[0xe6, 0x80, 0x48, 0xcf]);
+    bytes[0x12000..0x12000 + handler.len()].copy_from_slice(&handler);
+    let mut code = Vec::new();
+    store_apic(&mut code, 0xf0, 0x1ff);
+    store_apic(&mut code, 0xd0, 1 << 24);
+    code.extend_from_slice(&[0xf4, 0xf4]);
+    bytes[CODE as usize..CODE as usize + code.len()].copy_from_slice(&code);
+    let (partition, mut binders, _memory, _keeper) =
+        build_vps(&driver, &bytes, VmTime::from_100ns(0), true, 4).await;
+    let mut binder = binders.remove(0);
+    binder.set_observed_for_test(false);
+    let mut vp = binder.bind().unwrap();
+    let mut initial = long_mode_registers(
+        owned.core.cpu,
+        super::shared_mmu_tests::config(),
+        owned.tables,
+        0,
+    );
+    initial.rdi = DEVICE;
+    initial.rflags = 0x202;
+    vp.access_state(Vtl::Vtl0).set_registers(&initial).unwrap();
+    let mut devices = Devices::new();
+    devices.apic = true;
+    devices.port_io = true;
+    devices.released.store(true, Ordering::Release);
+    let stop = StopVpSource::new();
+    let (kick, kicked) = mesh::oneshot::<()>();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let start = std::time::Instant::now();
+            while !partition.is_waiting_for_test() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            partition.request_apic_interrupt(
+                Vtl::Vtl0,
+                vmcore::msi::MsiMessage {
+                    address: 0xfee0_100c,
+                    data: 0x160,
+                }
+                .decode_x86()
+                .unwrap(),
+            );
+            while devices.writes_done.load(Ordering::Acquire) == 0 {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            kick.send(());
+        });
+        vmm_core::partition_unit::block_on_vp(partition.clone(), VpIndex::new(0), async {
+            futures::future::join(
+                async {
+                    let _ = kicked.await;
+                    stop.stop();
+                },
+                vp.run_vp(stop.checker(), &devices),
+            )
+            .await
+            .1
+        })
+    });
+    assert!(matches!(result, Err(VpHaltReason::Stop(_))), "{result:?}");
+    assert!(
+        devices.faults.lock().is_empty(),
+        "{:?}",
+        devices.faults.lock()
+    );
+    assert_eq!(vp.access_state(Vtl::Vtl0).registers().unwrap().r10, 1);
+}
+
+#[cfg(all(feature = "direct-ram", target_os = "linux", guest_is_native))]
+#[async_test]
 async fn native_smp_shootdown_wakes_each_peer_after_a_shared_watch(driver: DefaultDriver) {
     use std::time::{Duration, Instant};
 

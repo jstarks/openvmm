@@ -193,11 +193,36 @@ impl Control {
     }
 
     fn request_apic_interrupt(&self, request: vmcore::apic::ApicInterrupt) {
-        if !self.has_apic
-            || request.delivery_mode.0 > 1
-            || (request.delivery_mode.0 == 1 && self.vps.len() != 1)
-        {
+        if !self.has_apic || request.delivery_mode.0 > 1 {
             self.unsupported();
+            return;
+        }
+        if request.delivery_mode.0 == 1 {
+            let mut candidates = self
+                .vps
+                .iter()
+                .filter(|vp| vp.routing.matches_msi(request.destination, request.logical));
+            let Some(target) = candidates.next() else {
+                return;
+            };
+            // A unique destination needs no lowest-priority arbitration.
+            if candidates.next().is_some() {
+                self.unsupported();
+                return;
+            }
+            if target
+                .routing
+                .post_msi(
+                    &target.remote,
+                    request.destination,
+                    request.logical,
+                    request.vector,
+                    request.level_triggered,
+                )
+                .is_err()
+            {
+                self.unsupported();
+            }
             return;
         }
         for vp in &self.vps {

@@ -1468,6 +1468,22 @@ async fn boot_no_vmbus_windows(config: PetriVmBuilder<OpenVmmPetriBackend>) -> a
 async fn boot_no_vmbus_windows_strudel(
     config: PetriVmBuilder<OpenVmmPetriBackend>,
 ) -> anyhow::Result<()> {
+    boot_no_vmbus_windows_strudel_with_vps(config, 1).await
+}
+
+#[cfg(feature = "strudel")]
+#[openvmm_test(uefi_x64(vhd(windows_datacenter_core_2022_x64_no_vmbus_prepped)))]
+async fn boot_no_vmbus_windows_strudel_4vp(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+) -> anyhow::Result<()> {
+    boot_no_vmbus_windows_strudel_with_vps(config, 4).await
+}
+
+#[cfg(feature = "strudel")]
+async fn boot_no_vmbus_windows_strudel_with_vps(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+    vp_count: u32,
+) -> anyhow::Result<()> {
     use vm_resource::IntoResource;
 
     boot_no_vmbus_windows(
@@ -1484,7 +1500,7 @@ async fn boot_no_vmbus_windows_strudel(
                 .into(),
             ))
             .with_processor_topology(petri::ProcessorTopology {
-                vp_count: 1,
+                vp_count,
                 ..Default::default()
             })
             .modify_backend(|b| {

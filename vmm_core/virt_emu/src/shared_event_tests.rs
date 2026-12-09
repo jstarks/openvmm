@@ -588,7 +588,7 @@ fn shared_frame_host_error_and_dma_never_replay_committed_prefix() {
 
 #[test]
 fn shared_iret_rejects_bad_images_without_early_cpu_commit() {
-    for kind in 0..9 {
+    for kind in 0..8 {
         let (mut bytes, mut owned) = fixture();
         bytes[CODE as usize..CODE as usize + 2].copy_from_slice(&[0x48, 0xcf]);
         let stack = owned.core.cpu.gpr[4];
@@ -602,11 +602,10 @@ fn shared_iret_rejects_bad_images_without_early_cpu_commit() {
             0 => {}
             1 => put(&mut bytes, stack + 8, 16),
             2 => put(&mut bytes, stack + 32, 8),
-            3 => put(&mut bytes, stack + 16, 1 << 8),
-            4 => put(&mut bytes, stack, 0x8000_0000_0000),
-            5 => put(&mut bytes, stack + 24, 0x8000_0000_0000),
-            6 => put(&mut bytes, 0x9008, 0),
-            7 => put(&mut bytes, 0x9010, 0),
+            3 => put(&mut bytes, stack, 0x8000_0000_0000),
+            4 => put(&mut bytes, stack + 24, 0x8000_0000_0000),
+            5 => put(&mut bytes, 0x9008, 0),
+            6 => put(&mut bytes, 0x9010, 0),
             _ => put(&mut bytes, pte(0x18000), 0x18000),
         }
         let initial = owned.core.cpu;
@@ -625,6 +624,55 @@ fn shared_iret_rejects_bad_images_without_early_cpu_commit() {
             );
             assert_eq!(cpu.cpu(), initial);
         }
+    }
+}
+
+#[test]
+fn shared_iret_restores_tf_and_traps_only_after_the_target_retires() {
+    const TF: u64 = 1 << 8;
+    const RETURN_STACK: u64 = 0x1c007;
+    for flags in [TF, TF | IF] {
+        let (mut bytes, owned) = fixture();
+        bytes[CODE as usize..CODE as usize + 5].copy_from_slice(&[0x48, 0xcf, 0x90, 0x90, 0xf4]);
+        gate(&mut bytes, 1, IRQ, 0x8e);
+        let stack = owned.core.cpu.gpr[4];
+        for (index, word) in [CODE + 3, 8, flags, RETURN_STACK, 16]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut bytes, stack + index as u64 * 8, word);
+        }
+        let mut expected = owned.core.cpu;
+        expected.rip = CODE + 3;
+        expected.gpr[4] = RETURN_STACK;
+        expected.flags = flags | 2;
+        let (memory, image) = backing(&bytes);
+        let lease = image.access();
+        let ram = lease.ram();
+        let mut cpu = shared(&owned);
+
+        let returned = one(&mut cpu, &ram);
+        assert_eq!(
+            (returned.retired, returned.delivered, returned.stop),
+            (1, 0, BatchStop::Budget),
+            "{returned:?}"
+        );
+        assert_eq!(cpu.cpu(), expected);
+
+        let target = one(&mut cpu, &ram);
+        assert_eq!((target.retired, target.delivered), (1, 0), "{target:?}");
+        expected.rip += 1;
+        assert_eq!(cpu.cpu(), expected);
+
+        let trapped = one(&mut cpu, &ram);
+        assert_eq!((trapped.retired, trapped.delivered), (0, 1), "{trapped:?}");
+        assert_eq!(cpu.cpu().rip, IRQ);
+        assert_eq!(cpu.cpu().flags & TF, 0);
+        assert_ne!(cpu.state().system.dr6 & (1 << 14), 0);
+        let frame = cpu.cpu().gpr[4];
+        assert_eq!(memory.read_plain::<u64>(frame).unwrap(), CODE + 4);
+        assert_eq!(memory.read_plain::<u64>(frame + 16).unwrap(), flags | 2);
+        assert_eq!(memory.read_plain::<u64>(frame + 24).unwrap(), RETURN_STACK);
     }
 }
 

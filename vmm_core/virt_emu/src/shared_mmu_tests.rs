@@ -77,7 +77,8 @@ fn compare(mut data: Vec<u8>, c: Config, va: u64, access: Access, user: bool) {
 #[test]
 fn shared_atomic_operations_observe_dma_at_the_locked_operation() {
     use x86_system::WordResult;
-    use x86_system::arch::{integer::Operation, operand::Width};
+    use x86_system::arch::operand::Width;
+    use x86_system::memory::physical::AtomicUpdate;
     for arithmetic in [false, true] {
         let data = bytes();
         let (memory, image) = fixture(&data);
@@ -85,7 +86,7 @@ fn shared_atomic_operations_observe_dma_at_the_locked_operation() {
         let ram = lease.ram();
         let mut mmu = Translator::new(config(), 0x77);
         let accepted = if arithmetic {
-            mmu.begin_locked_modify(0, Operation::Inc, 0, 1, Width::Byte)
+            mmu.begin_fetch(0, AtomicUpdate::Add, 1, Width::Byte)
         } else {
             mmu.begin_compare_exchange(0, 0xa1, 0x22, Width::Byte)
         };
@@ -98,7 +99,7 @@ fn shared_atomic_operations_observe_dma_at_the_locked_operation() {
                 Request::Atomic {
                     address: 0x5000,
                     ..
-                } | Request::AtomicInteger {
+                } | Request::Fetch {
                     address: 0x5000,
                     ..
                 }
@@ -114,14 +115,7 @@ fn shared_atomic_operations_observe_dma_at_the_locked_operation() {
             }
         }
         assert!(raced);
-        assert_eq!(
-            completed,
-            Some(WordResult::Success(if arithmetic {
-                x86_system::arch::integer::evaluate(Operation::Inc, 0xa5, 0, Width::Byte, 1).flags
-            } else {
-                0xa5
-            }))
-        );
+        assert_eq!(completed, Some(WordResult::Success(0xa5)));
         assert_eq!(
             memory.read_plain::<u64>(0x5000).unwrap(),
             if arithmetic { 0xa6 } else { 0xa5 }

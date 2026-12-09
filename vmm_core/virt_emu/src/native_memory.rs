@@ -24,9 +24,9 @@ use virt::PartitionMemoryMap;
 use x86_system::memory::physical::{
     self as physical, AtomicOperation, AtomicResult, CodeToken, PhysicalRam,
 };
-use x86_system::ram_ranges::RangeError;
 #[cfg(test)]
-use x86_system::{arch::integer, memory::physical::CopyErrorKind};
+use x86_system::memory::physical::{AtomicBitUpdate, AtomicUpdate, CopyErrorKind};
+use x86_system::ram_ranges::RangeError;
 
 /// Failure of the physical RAM interface, not an architectural guest exception.
 #[derive(Debug, thiserror::Error)]
@@ -529,7 +529,6 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::thread;
     use test_with_tracing::test;
-    use x86_system::arch::operand::Width;
 
     struct TestMemory {
         // The metadata must be destroyed before the backing reservation.
@@ -703,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_width_atomics_return_operand_or_flags_and_frame_neighbors() {
+    fn exact_width_atomics_return_original_data_and_frame_neighbors() {
         atomic_matrix(false, false);
     }
 
@@ -716,12 +715,7 @@ mod tests {
     fn atomic_matrix(unaligned: bool, pair_only: bool) {
         // xtask-fmt allow-target-arch cpu-intrinsic
         let native_pair_only = cfg!(target_arch = "aarch64");
-        for (width, operand_width) in [
-            (1u8, Width::Byte),
-            (2, Width::Word),
-            (4, Width::Dword),
-            (8, Width::Qword),
-        ] {
+        for width in [1u8, 2, 4, 8] {
             let addresses = if unaligned {
                 vec![1, 3, 6, 7, 14, 62, 4096 - u64::from(width)]
             } else {
@@ -742,37 +736,25 @@ mod tests {
                     },
                     AtomicOperation::FetchAdd { source: 7 },
                 ];
-                for operation in [
-                    integer::Operation::Add,
-                    integer::Operation::Adc,
-                    integer::Operation::Sub,
-                    integer::Operation::Sbb,
-                    integer::Operation::And,
-                    integer::Operation::Or,
-                    integer::Operation::Xor,
-                    integer::Operation::Inc,
-                    integer::Operation::Dec,
-                    integer::Operation::Neg,
-                    integer::Operation::Not,
-                    integer::Operation::BitSet,
-                    integer::Operation::BitReset,
-                    integer::Operation::BitComplement,
+                for (operation, source) in [
+                    (AtomicUpdate::Add, 7),
+                    (AtomicUpdate::Add, u64::MAX),
+                    (AtomicUpdate::And, 7),
+                    (AtomicUpdate::Or, 7),
+                    (AtomicUpdate::Xor, 7),
+                    (AtomicUpdate::Xor, u64::MAX),
+                    (AtomicUpdate::Neg, 0),
                 ] {
-                    if width == 1
-                        && matches!(
-                            operation,
-                            integer::Operation::BitSet
-                                | integer::Operation::BitReset
-                                | integer::Operation::BitComplement
-                        )
-                    {
-                        continue;
+                    operations.push(AtomicOperation::Fetch { operation, source });
+                }
+                for operation in [
+                    AtomicBitUpdate::Set,
+                    AtomicBitUpdate::Clear,
+                    AtomicBitUpdate::Toggle,
+                ] {
+                    for bit in [0, 7, u64::from(width) * 8 + 1] {
+                        operations.push(AtomicOperation::Bit { operation, bit });
                     }
-                    operations.push(AtomicOperation::Integer {
-                        operation,
-                        source: 7,
-                        flags: 0x202003,
-                    });
                 }
                 for operation in operations {
                     let memory = fixture();
@@ -796,14 +778,25 @@ mod tests {
                         AtomicOperation::FetchAdd { source } => {
                             (0x5a + source, AtomicResult::Value(0x5a))
                         }
-                        AtomicOperation::Integer {
-                            operation,
-                            source,
-                            flags,
-                        } => {
-                            let outcome =
-                                integer::evaluate(operation, 0x5a, source, operand_width, flags);
-                            (outcome.value, AtomicResult::Flags(outcome.flags))
+                        AtomicOperation::Fetch { operation, source } => {
+                            let replacement = match operation {
+                                AtomicUpdate::Add => 0x5au64.wrapping_add(source),
+                                AtomicUpdate::And => 0x5a & source,
+                                AtomicUpdate::Or => 0x5a | source,
+                                AtomicUpdate::Xor => 0x5a ^ source,
+                                AtomicUpdate::Neg => 0u64.wrapping_sub(0x5a),
+                            };
+                            (replacement, AtomicResult::Value(0x5a))
+                        }
+                        AtomicOperation::Bit { operation, bit } => {
+                            let bit = bit & (u64::from(width) * 8 - 1);
+                            let mask = 1u64 << bit;
+                            let replacement = match operation {
+                                AtomicBitUpdate::Set => 0x5a | mask,
+                                AtomicBitUpdate::Clear => 0x5a & !mask,
+                                AtomicBitUpdate::Toggle => 0x5a ^ mask,
+                            };
+                            (replacement, AtomicResult::Value((0x5a >> bit) & 1))
                         }
                         AtomicOperation::CompareExchange16 { .. } => {
                             unreachable!("pair operations are outside the scalar atomic matrix")
@@ -891,10 +884,9 @@ mod tests {
             ram: &ram,
             conflict: true.into(),
         };
-        let op = AtomicOperation::Integer {
-            operation: integer::Operation::And,
+        let op = AtomicOperation::Fetch {
+            operation: AtomicUpdate::And,
             source: 0xffff_ff7f,
-            flags: 0x40246,
         };
         let error = fallback.atomic_unaligned(6, 4, op).unwrap_err();
         assert_eq!(error.completed, 0);
@@ -902,7 +894,7 @@ mod tests {
         assert_eq!(read(&ram, 6, 4), 0x180);
         assert_eq!(
             fallback.atomic_unaligned(6, 4, op).unwrap(),
-            AtomicResult::Flags(0x40206)
+            AtomicResult::Value(0x180)
         );
         assert_eq!(read(&ram, 6, 4), 0x100);
         assert_eq!(read(&ram, 15, 1), 0xee);
@@ -923,17 +915,12 @@ mod tests {
     #[test]
     fn split_locked_bit_requests_use_supported_native_atomics() {
         use x86_system::mmu::translate::{Reply, Request, perform};
-        for (address, size, width) in [
-            (7, 2, Width::Word),
-            (6, 4, Width::Dword),
-            (14, 8, Width::Qword),
-            (62, 8, Width::Qword),
-        ] {
+        for (address, size) in [(7, 2), (6, 4), (14, 8), (62, 8)] {
             for source in [7, u64::from(size) * 8 - 1] {
                 for operation in [
-                    integer::Operation::BitSet,
-                    integer::Operation::BitReset,
-                    integer::Operation::BitComplement,
+                    AtomicBitUpdate::Set,
+                    AtomicBitUpdate::Clear,
+                    AtomicBitUpdate::Toggle,
                 ] {
                     for old_bit in [false, true] {
                         let memory = fixture();
@@ -944,27 +931,19 @@ mod tests {
                         let mut expected = [0x55u8; 128];
                         expected[byte] = (expected[byte] & !mask) | if old_bit { mask } else { 0 };
                         memory.write_at(0, &expected).unwrap();
-                        let evaluated = integer::evaluate(
-                            operation,
-                            read(&ram, address, size),
-                            source,
-                            width,
-                            0x40246,
-                        );
-                        let request = Request::AtomicInteger {
+                        let request = Request::AtomicBit {
                             address,
                             size,
                             operation,
-                            source,
-                            flags: 0x40246,
+                            bit: source,
                         };
                         assert_eq!(
                             perform(&ram, request).unwrap(),
-                            Reply::AtomicFlags(evaluated.flags)
+                            Reply::Atomic(u64::from(old_bit))
                         );
                         expected[byte] = match operation {
-                            integer::Operation::BitSet => expected[byte] | mask,
-                            integer::Operation::BitReset => expected[byte] & !mask,
+                            AtomicBitUpdate::Set => expected[byte] | mask,
+                            AtomicBitUpdate::Clear => expected[byte] & !mask,
                             _ => expected[byte] ^ mask,
                         };
                         let mut actual = [0; 128];
@@ -991,20 +970,10 @@ mod tests {
             (4, 8, exchange),
             (
                 0,
-                8,
-                AtomicOperation::Integer {
-                    operation: integer::Operation::Cmp,
-                    source: 0,
-                    flags: 0,
-                },
-            ),
-            (
-                0,
-                1,
-                AtomicOperation::Integer {
-                    operation: integer::Operation::BitSet,
-                    source: 0,
-                    flags: 0,
+                3,
+                AtomicOperation::Bit {
+                    operation: AtomicBitUpdate::Set,
+                    bit: 0,
                 },
             ),
         ] {

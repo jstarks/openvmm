@@ -2167,6 +2167,11 @@ async fn vm_config_from_command_line(
     pcie_devices.extend(vfio_pcie_devices);
 
     let mut cfg = Config {
+        dynamic_memory: opt.dynamic_memory.map(|technology| match technology {
+            cli_args::DynamicMemoryCli::VirtioMem => {
+                openvmm_defs::config::DynamicMemoryTechnology::VirtioMem
+            }
+        }),
         chipset,
         load_mode,
         floppy_disks,
@@ -3091,7 +3096,8 @@ async fn run_control_inner(
 
         vm_config
             .virtio_devices
-            .extend(openvmm_helpers::config::virtio_mem_devices(
+            .extend(openvmm_helpers::config::dynamic_memory_devices(
+                vm_config.dynamic_memory,
                 &vm_config.numa,
             )?);
         let params = VmWorkerParameters {

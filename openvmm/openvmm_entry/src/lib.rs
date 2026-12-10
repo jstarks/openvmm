@@ -2202,6 +2202,7 @@ async fn vm_config_from_command_line(
                                         .expect("NUMA memory size was validated")
                                         .0,
                                     prefetch_memory: n.memory.prefetch,
+                                    max_mem_size: n.memory.max.map(|size| size.0),
                                     private_memory: n.memory.shared == Some(false),
                                     transparent_hugepages: n
                                         .memory
@@ -2233,6 +2234,7 @@ async fn vm_config_from_command_line(
                     nodes: vec![NumaNode {
                         mem: Some(MemoryConfig {
                             mem_size: opt.memory_size(),
+                            max_mem_size: opt.memory.max.map(|size| size.0),
                             prefetch_memory: opt.prefetch_memory(),
                             private_memory: opt.private_memory(),
                             transparent_hugepages: opt.transparent_hugepages(),
@@ -3087,14 +3089,14 @@ async fn run_control_inner(
             (shared_memory, None)
         };
 
-        let params = VmWorkerParameters {
+        let params = VmWorkerParameters::new(
             hypervisor,
-            cfg: vm_config,
+            vm_config,
             saved_state,
-            guest_ram: shared_memory.map(GuestRamSource::MapShared),
-            rpc: rpc_recv,
-            notify: notify_send,
-        };
+            shared_memory.map(GuestRamSource::MapShared),
+            rpc_recv,
+            notify_send,
+        )?;
         vm_host
             .launch_worker(VM_WORKER, params)
             .await

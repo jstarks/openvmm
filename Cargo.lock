@@ -4747,7 +4747,6 @@ dependencies = [
  "thiserror 2.0.16",
  "tracing",
  "virt",
- "vm_resource",
  "vmcore",
  "windows-sys 0.61.0",
 ]
@@ -6235,6 +6234,7 @@ dependencies = [
  "unix_socket",
  "virt",
  "virt_whp",
+ "virtio_resources",
  "vm_resource",
  "vmbus_proxy",
  "vmgs_resources",

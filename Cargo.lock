@@ -11005,12 +11005,14 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitfield-struct 0.11.0",
  "futures",
  "guestmem",
  "guid",
  "inspect",
  "memory_range",
  "mesh",
+ "open_enum",
  "pal_async",
  "parking_lot",
  "task_control",
@@ -11023,6 +11025,7 @@ dependencies = [
  "vmbus_channel",
  "vmbus_dynmem_resources",
  "vmcore",
+ "zerocopy",
 ]
 
 [[package]]

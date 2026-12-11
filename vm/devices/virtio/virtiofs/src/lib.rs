@@ -9,6 +9,9 @@ mod file;
 mod inode;
 #[cfg(test)]
 mod integration_tests;
+mod name_graph;
+#[cfg(all(test, windows))]
+mod name_graph_tests;
 pub mod resolver;
 #[cfg(windows)]
 mod section;
@@ -141,6 +144,7 @@ impl Fuse for VirtioFs {
             self.synthetic_root_attr()
         } else {
             let inode = self.get_inode(node_id)?;
+            let _namespace = inode.volume.namespace.read();
             inode.get_attr()?
         };
 
@@ -168,6 +172,7 @@ impl Fuse for VirtioFs {
             self.synthetic_root_statx(mask)
         } else {
             let inode = self.get_inode(node_id)?;
+            let _namespace = inode.volume.namespace.read();
             inode.get_statx()?
         };
 
@@ -197,6 +202,7 @@ impl Fuse for VirtioFs {
             if arg.valid & !(FATTR_FH | FATTR_LOCKOWNER) != 0 {
                 self.check_writable(&inode)?;
             }
+            let _namespace = inode.volume.namespace.read();
             inode.set_attr(arg, request.uid())?
         };
 
@@ -231,7 +237,8 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_open_readonly(&inode, options)?;
         let reservation = self.reserve_file()?;
-        let file = inode.open(options)?;
+        let _namespace = inode.volume.namespace.read();
+        let file = Arc::clone(&inode).open(options)?;
         let fh = reservation.insert(file)?;
 
         // TODO: Optionally allow caching.
@@ -252,6 +259,7 @@ impl Fuse for VirtioFs {
         self.check_writable(&inode)?;
         let inode_reservation = self.reserve_inode()?;
         let file_reservation = self.reserve_file()?;
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr, file) =
             inode.create(name, options, arg.mode, request.uid(), request.gid())?;
 
@@ -279,6 +287,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let reservation = self.reserve_inode()?;
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr) = inode.mkdir(name, arg.mode, request.uid(), request.gid())?;
         let (_, node_id) = reservation.insert(new_inode)?;
         Ok(fuse_entry_out::new(
@@ -301,6 +310,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let reservation = self.reserve_inode()?;
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr) =
             inode.mknod(name, arg.mode, request.uid(), request.gid(), arg.rdev)?;
 
@@ -325,6 +335,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
         let reservation = self.reserve_inode()?;
+        let _namespace = inode.volume.namespace.read();
         let (new_inode, attr) = inode.symlink(name, target, request.uid(), request.gid())?;
 
         let (_, node_id) = reservation.insert(new_inode)?;
@@ -343,6 +354,7 @@ impl Fuse for VirtioFs {
         let inode = self.get_inode(request.node_id())?;
         let target_inode = self.get_inode(target)?;
         self.check_writable(&inode)?;
+        let _namespace = inode.volume.namespace.write();
         let attr = inode.link(name, &target_inode)?;
 
         // Increment the lookup count since we're returning an entry for this inode.
@@ -360,6 +372,7 @@ impl Fuse for VirtioFs {
 
     fn read_link(&self, request: &Request) -> lx::Result<lx::LxString> {
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         inode.read_link()
     }
 
@@ -442,6 +455,7 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::EXDEV);
         }
         self.check_writable(&inode)?;
+        let _namespace = inode.volume.namespace.write();
         inode.rename(name, &new_inode, new_name, flags)?;
         // A rename doesn't preserve inode identity on path-keyed volumes, so
         // evict both the vacated source path and the overwritten destination
@@ -461,6 +475,7 @@ impl Fuse for VirtioFs {
             return Ok(fuse_kstatfs::new(0, 0, 0, 0, 0, 512, 255, 512));
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         inode.stat_fs()
     }
 
@@ -481,6 +496,7 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::ENODATA);
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         let mut value = vec![0u8; size as usize];
         let size = inode.get_xattr(name, Some(&mut value))?;
         value.truncate(size);
@@ -492,6 +508,7 @@ impl Fuse for VirtioFs {
             return Err(lx::Error::ENODATA);
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         let size = inode.get_xattr(name, None)?;
         let size = size.try_into().map_err(|_| lx::Error::E2BIG)?;
         Ok(size)
@@ -509,6 +526,7 @@ impl Fuse for VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
+        let _namespace = inode.volume.namespace.read();
         inode.set_xattr(name, value, flags)
     }
 
@@ -517,6 +535,7 @@ impl Fuse for VirtioFs {
             return Ok(Vec::new());
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         let mut list = vec![0u8; size as usize];
         let size = inode.list_xattr(Some(&mut list))?;
         list.truncate(size);
@@ -528,6 +547,7 @@ impl Fuse for VirtioFs {
             return Ok(0);
         }
         let inode = self.get_inode(request.node_id())?;
+        let _namespace = inode.volume.namespace.read();
         let size = inode.list_xattr(None)?;
         let size = size.try_into().map_err(|_| lx::Error::E2BIG)?;
         Ok(size)
@@ -539,6 +559,7 @@ impl Fuse for VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
+        let _namespace = inode.volume.namespace.read();
         inode.remove_xattr(name)
     }
 
@@ -632,6 +653,33 @@ impl VirtioFs {
     }
 
     fn lookup_helper(&self, inode: &VirtioFsInode, name: &lx::LxStr) -> lx::Result<fuse_entry_out> {
+        let _namespace = inode.volume.namespace.read();
+        if inode.has_name_graph() {
+            let (path, stat) = inode.stat_child(name)?;
+            let mut inodes = self.inner.inodes.write();
+            if let Some((existing, node_id)) = inodes
+                .inodes_by_key
+                .get(&DedupKey::Ino(inode.volume_id(), stat.inode_nr))
+            {
+                if existing.has_name_graph() && existing.file_type() == stat.mode & lx::S_IFMT {
+                    existing.observe_child(inode, &path)?;
+                    existing.inc_lookup();
+                    return Ok(fuse_entry_out::new(
+                        *node_id,
+                        ENTRY_TIMEOUT,
+                        ATTRIBUTE_TIMEOUT,
+                        existing.attr_from_stat(&stat),
+                    ));
+                }
+            }
+            let (new_inode, node_id) = inodes.insert(inode.child_with_attr(path, &stat)?)?;
+            return Ok(fuse_entry_out::new(
+                node_id,
+                ENTRY_TIMEOUT,
+                ATTRIBUTE_TIMEOUT,
+                new_inode.attr_from_stat(&stat),
+            ));
+        }
         let (new_inode, attr) = inode.lookup_child(name)?;
         let (_, new_inode_nr) = self.insert_inode(new_inode)?;
         Ok(fuse_entry_out::new(
@@ -649,6 +697,7 @@ impl VirtioFs {
         }
         let inode = self.get_inode(request.node_id())?;
         self.check_writable(&inode)?;
+        let _namespace = inode.volume.namespace.write();
         inode.unlink(name, flags)?;
         // On path-keyed volumes the path is the inode's identity, so evict it
         // now; a later create at the same path must not alias the removed inode.
@@ -929,15 +978,15 @@ impl InodeMap {
     }
 
     /// Insert an inode into the map, returning its node ID.
-    pub fn insert(&mut self, inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
+    pub fn insert(&mut self, mut inode: VirtioFsInode) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
+        inode.publish_names()?;
         // Reuse an existing node id for the same host file; see `DedupKey`
         // for how each volume type is keyed.
         match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
             Entry::Occupied(entry) => {
                 // Inode found; increment its count and return the existing FUSE node ID.
-                let new_path = inode.clone_path();
                 let (existing, node_id) = entry.get();
-                existing.lookup(new_path);
+                existing.observe_lookup(&inode);
                 Ok((Arc::clone(existing), *node_id))
             }
             Entry::Vacant(entry) => {
@@ -957,18 +1006,18 @@ impl InodeMap {
     pub fn insert_reserved(
         &mut self,
         reservation: &HandleReservation,
-        inode: VirtioFsInode,
+        mut inode: VirtioFsInode,
     ) -> lx::Result<(Arc<VirtioFsInode>, u64)> {
         if !self.inodes_by_node_id.is_current(reservation) {
             return Err(lx::Error::ENOSPC);
         }
+        inode.publish_names()?;
 
         match Self::dedup_entry(&mut self.inodes_by_key, &inode) {
             Entry::Occupied(entry) => {
                 self.inodes_by_node_id.release_reservation(reservation);
-                let new_path = inode.clone_path();
                 let (existing, existing_node_id) = entry.get();
-                existing.lookup(new_path);
+                existing.observe_lookup(&inode);
                 Ok((Arc::clone(existing), *existing_node_id))
             }
             Entry::Vacant(entry) => {
@@ -1072,7 +1121,7 @@ mod tests {
     use zerocopy::FromZeros;
     use zerocopy::IntoBytes;
 
-    fn request(node_id: u64) -> Request {
+    pub(super) fn request(node_id: u64) -> Request {
         let header = fuse_in_header {
             len: (size_of::<fuse_in_header>() + 2) as u32,
             opcode: FUSE_LOOKUP,
@@ -1428,8 +1477,9 @@ mod tests {
                 host.rename("allowed", "blocked.EXE", 0).unwrap();
                 std::fs::create_dir(root.path().join("allowed")).unwrap();
                 assert_ne!(host.lstat("allowed").unwrap().inode_nr, inode.inode_nr());
-                // Both FUSE getters report the cached guest inode, hiding the mismatch.
-                assert_eq!(inode.get_attr().unwrap().ino, file.get_attr().unwrap().ino);
+                // Node getattr rejects the mismatch using its existing metadata result.
+                assert_eq!(inode.get_attr().unwrap_err(), lx::Error::ENOENT);
+                assert_eq!(file.get_attr().unwrap().ino, inode.guest_inode_nr());
                 assert_eq!(
                     file.read_dir(&fs, offset, 4096, false).unwrap_err(),
                     lx::Error::EACCES,

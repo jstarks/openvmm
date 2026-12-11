@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use crate::file::VirtioFsFile;
+use crate::name_graph::NameNode;
 use crate::util;
 use fuse::protocol::*;
 use lx::LxStr;
@@ -10,6 +11,7 @@ use lxutil::LxCreateOptions;
 use lxutil::LxVolume;
 use lxutil::PathBufExt;
 use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,6 +44,9 @@ pub(crate) struct VirtioFsVolume {
     id: u32,
     readonly: bool,
     stable_file_ids: bool,
+    pub(crate) namespace: RwLock<()>,
+    // Keep parent identity available when FUSE forgets an inode before its children.
+    names: RwLock<HashMap<(lx::ino_t, lx::mode_t), Arc<NameNode>>>,
 }
 
 impl VirtioFsVolume {
@@ -52,6 +57,8 @@ impl VirtioFsVolume {
             id,
             readonly,
             stable_file_ids,
+            namespace: RwLock::new(()),
+            names: RwLock::new(HashMap::new()),
         }
     }
 
@@ -100,6 +107,7 @@ pub(crate) enum DedupKey {
 pub struct VirtioFsInode {
     pub(crate) volume: Arc<VirtioFsVolume>,
     path: RwLock<PathBuf>,
+    names: Option<Arc<NameNode>>,
     lookup_count: AtomicU64,
     inode_nr: lx::ino_t,
     file_type: lx::mode_t,
@@ -118,15 +126,78 @@ impl VirtioFsInode {
 
     /// Create a new inode for the specified path, with previously retrieved attributes.
     pub fn with_attr(volume: Arc<VirtioFsVolume>, path: PathBuf, stat: &lx::Stat) -> Self {
+        let names = (cfg!(windows) && volume.supports_stable_file_id())
+            .then(|| NameNode::root(path.clone(), lx::s_isdir(stat.mode)));
+        Self::with_location(volume, path, stat, names)
+    }
+
+    fn with_location(
+        volume: Arc<VirtioFsVolume>,
+        path: PathBuf,
+        stat: &lx::Stat,
+        names: Option<Arc<NameNode>>,
+    ) -> Self {
         let guest_inode_nr = volume.map_inode(stat.inode_nr);
         Self {
             volume,
+            names,
             path: RwLock::new(path),
             lookup_count: AtomicU64::new(1),
             inode_nr: stat.inode_nr,
             file_type: stat.mode & lx::S_IFMT,
             guest_inode_nr,
         }
+    }
+
+    pub(crate) fn child_with_attr(&self, path: PathBuf, stat: &lx::Stat) -> lx::Result<Self> {
+        let names = if let Some(parent) = &self.names {
+            let name = path.file_name().ok_or(lx::Error::EINVAL)?;
+            let key = (stat.inode_nr, stat.mode & lx::S_IFMT);
+            let existing = self.volume.names.read().get(&key).cloned();
+            Some(if let Some(existing) = existing {
+                existing.attach(parent, name)?;
+                existing
+            } else {
+                NameNode::child(parent, name, lx::s_isdir(stat.mode))
+            })
+        } else {
+            None
+        };
+        Ok(Self::with_location(
+            Arc::clone(&self.volume),
+            path,
+            stat,
+            names,
+        ))
+    }
+
+    pub(crate) fn has_name_graph(&self) -> bool {
+        self.names.is_some()
+    }
+
+    pub(crate) fn observe_child(&self, parent: &Self, path: &std::path::Path) -> lx::Result<()> {
+        if let (Some(node), Some(parent)) = (&self.names, &parent.names) {
+            node.attach(parent, path.file_name().ok_or(lx::Error::EINVAL)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish_names(&mut self) -> lx::Result<()> {
+        if let Some(candidate) = &self.names {
+            let key = (self.inode_nr, self.file_type);
+            let existing = self.volume.names.read().get(&key).cloned();
+            if let Some(existing) = existing {
+                if Arc::ptr_eq(&existing, candidate) {
+                    return Ok(());
+                }
+                existing.observe(candidate)?;
+                self.names = Some(existing);
+            } else {
+                candidate.publish()?;
+                self.volume.names.write().insert(key, Arc::clone(candidate));
+            }
+        }
+        Ok(())
     }
 
     /// Return the files inode number as reported by the underlying file system.
@@ -186,8 +257,19 @@ impl VirtioFsInode {
     /// Increments the lookup count.
     pub fn lookup(&self, new_path: PathBuf) {
         self.lookup_count.fetch_add(1, Ordering::AcqRel);
+        if let Some(names) = &self.names {
+            names.reset_root(new_path.clone());
+        }
         let mut path = self.path.write();
         *path = new_path;
+    }
+
+    pub(crate) fn observe_lookup(&self, other: &Self) {
+        if self.names.is_some() {
+            self.inc_lookup();
+        } else {
+            self.lookup(other.path.read().clone());
+        }
     }
 
     /// Increments the lookup count without updating the path.
@@ -213,21 +295,37 @@ impl VirtioFsInode {
 
     /// Performs a lookup for a child of this inode.
     pub fn lookup_child(&self, name: &LxStr) -> lx::Result<(VirtioFsInode, fuse_attr)> {
-        let path = self.child_path(name)?;
-        let (inode, stat) = VirtioFsInode::new(Arc::clone(&self.volume), path)?;
+        let (path, stat) = self.stat_child(name)?;
+        let inode = self.child_with_attr(path, &stat)?;
         let attr = inode.attr_from_stat(&stat);
         Ok((inode, attr))
     }
 
+    pub(crate) fn stat_child(&self, name: &LxStr) -> lx::Result<(PathBuf, lx::Stat)> {
+        let path = self.child_path(name)?;
+        let stat = self.volume.lstat(&path)?;
+        Ok((path, stat))
+    }
+
     /// Retrieves the attributes of this inode.
     pub fn get_attr(&self) -> lx::Result<fuse_attr> {
-        let stat = self.volume.lstat(&*self.get_path())?;
+        let stat = self.volume.lstat(&self.get_path()?)?;
+        self.check_identity(&stat)?;
         Ok(self.attr_from_stat(&stat))
+    }
+
+    fn check_identity(&self, stat: &lx::Stat) -> lx::Result<()> {
+        if self.names.is_some()
+            && (stat.inode_nr != self.inode_nr || stat.mode & lx::S_IFMT != self.file_type)
+        {
+            return Err(lx::Error::ENOENT);
+        }
+        Ok(())
     }
 
     /// Validates directory policy against the object being enumerated.
     pub(crate) fn check_directory_handle(&self, file: &lxutil::LxFile) -> lx::Result<()> {
-        let path = self.get_path();
+        let path = self.get_path()?;
         let stat = self.volume.lstat(&*path)?;
         // The share root is captured by the volume, not resolved by a mutable pathname.
         if path.as_os_str().is_empty() {
@@ -246,7 +344,13 @@ impl VirtioFsInode {
 
     /// Retrieves the extended attributes of this inode.
     pub fn get_statx(&self) -> lx::Result<fuse_statx> {
-        let statx = self.volume.statx(&*self.get_path())?;
+        let statx = self.volume.statx(&self.get_path()?)?;
+        if self.names.is_some()
+            && (statx.inode_id != self.inode_nr
+                || u32::from(statx.mode) & lx::S_IFMT != self.file_type)
+        {
+            return Err(lx::Error::ENOENT);
+        }
         Ok(self.statx_from(&statx))
     }
 
@@ -257,13 +361,13 @@ impl VirtioFsInode {
         // Because FUSE_HANDLE_KILLPRIV is set, set-user-ID and set-group-ID must be cleared
         // depending on the attributes being set. Lxutil takes care of that on Windows (and Linux
         // does it naturally).
-        let stat = self.volume.set_attr_stat(&*self.get_path(), attr)?;
+        let stat = self.volume.set_attr_stat(&self.get_path()?, attr)?;
         Ok(self.attr_from_stat(&stat))
     }
 
     /// Opens the inode, creating a file object.
     pub fn open(self: Arc<VirtioFsInode>, options: i32) -> lx::Result<VirtioFsFile> {
-        let file = self.volume.open(&*self.get_path(), options, None)?;
+        let file = self.volume.open(&self.get_path()?, options, None)?;
         Ok(VirtioFsFile::new(file, self))
     }
 
@@ -281,7 +385,7 @@ impl VirtioFsInode {
         let open_options = open_options | lx::O_CREAT;
         let file = self.volume.open(&path, open_options, Some(options))?;
         let stat = file.fstat()?.into();
-        let inode = Self::with_attr(Arc::clone(&self.volume), path, &stat);
+        let inode = self.child_with_attr(path, &stat)?;
         let attr = inode.attr_from_stat(&stat);
         Ok((inode, attr, file))
     }
@@ -299,7 +403,7 @@ impl VirtioFsInode {
             .volume
             .mkdir_stat(&path, LxCreateOptions::new(mode, uid, gid))?;
 
-        let inode = Self::with_attr(Arc::clone(&self.volume), path, &stat);
+        let inode = self.child_with_attr(path, &stat)?;
         let attr = inode.attr_from_stat(&stat);
         Ok((inode, attr))
     }
@@ -320,7 +424,7 @@ impl VirtioFsInode {
             device_id as usize,
         )?;
 
-        let inode = Self::with_attr(Arc::clone(&self.volume), path, &stat);
+        let inode = self.child_with_attr(path, &stat)?;
         let attr = inode.attr_from_stat(&stat);
         Ok((inode, attr))
     }
@@ -340,7 +444,7 @@ impl VirtioFsInode {
             LxCreateOptions::new(lx::S_IFLNK | 0o777, uid, gid),
         )?;
 
-        let inode = Self::with_attr(Arc::clone(&self.volume), path, &stat);
+        let inode = self.child_with_attr(path, &stat)?;
         let attr = inode.attr_from_stat(&stat);
         Ok((inode, attr))
     }
@@ -351,7 +455,11 @@ impl VirtioFsInode {
             return Err(lx::Error::EXDEV);
         }
         let path = self.child_path(name)?;
-        let stat = self.volume.link_stat(&*target.get_path(), path)?;
+        let stat = self.volume.link_stat(&target.get_path()?, &path)?;
+        target.check_identity(&stat)?;
+        if let (Some(parent), Some(target)) = (&self.names, &target.names) {
+            target.attach(parent, path.file_name().ok_or(lx::Error::EINVAL)?)?;
+        }
         // The reply describes the shared (target) inode, so namespace via the
         // target rather than this directory inode.
         Ok(target.attr_from_stat(&stat))
@@ -359,13 +467,17 @@ impl VirtioFsInode {
 
     /// Reads the target of the symbolic link, if this inode is a symbolic link.
     pub fn read_link(&self) -> lx::Result<LxString> {
-        self.volume.read_link(&*self.get_path())
+        self.volume.read_link(&self.get_path()?)
     }
 
     /// Removes a file or directory child of this inode.
     pub fn unlink(&self, name: &LxStr, flags: i32) -> lx::Result<()> {
         let path = self.child_path(name)?;
-        self.volume.unlink(path, flags)
+        self.volume.unlink(&path, flags)?;
+        if let Some(parent) = &self.names {
+            parent.remove(path.file_name().ok_or(lx::Error::EINVAL)?);
+        }
+        Ok(())
     }
 
     /// Renames a child of this inode.
@@ -378,12 +490,20 @@ impl VirtioFsInode {
     ) -> lx::Result<()> {
         let path = self.child_path(name)?;
         let new_path = new_dir.child_path(new_name)?;
-        self.volume.rename(path, new_path, flags)
+        self.volume.rename(&path, &new_path, flags)?;
+        if let (Some(parent), Some(destination)) = (&self.names, &new_dir.names) {
+            parent.rename(
+                path.file_name().ok_or(lx::Error::EINVAL)?,
+                destination,
+                new_path.file_name().ok_or(lx::Error::EINVAL)?,
+            )?;
+        }
+        Ok(())
     }
 
     /// Gets the attributes of the file system that the inode resides on.
     pub fn stat_fs(&self) -> lx::Result<fuse_kstatfs> {
-        let stat_fs = self.volume.stat_fs(&*self.get_path())?;
+        let stat_fs = self.volume.stat_fs(&self.get_path()?)?;
         Ok(fuse_kstatfs::new(
             stat_fs.block_count,
             stat_fs.free_block_count,
@@ -398,28 +518,28 @@ impl VirtioFsInode {
 
     /// Gets the value or the size of an extended attribute on this inode.
     pub fn get_xattr(&self, name: &LxStr, value: Option<&mut [u8]>) -> lx::Result<usize> {
-        self.volume.get_xattr(&*self.get_path(), name, value)
+        self.volume.get_xattr(&self.get_path()?, name, value)
     }
 
     /// Sets an extended attribute on this inode.
     pub fn set_xattr(&self, name: &LxStr, value: &[u8], flags: u32) -> lx::Result<()> {
         self.volume
-            .set_xattr(&*self.get_path(), name, value, flags as i32)
+            .set_xattr(&self.get_path()?, name, value, flags as i32)
     }
 
     /// Lists the extended attributes on this inode.
     pub fn list_xattr(&self, list: Option<&mut [u8]>) -> lx::Result<usize> {
-        self.volume.list_xattr(&*self.get_path(), list)
+        self.volume.list_xattr(&self.get_path()?, list)
     }
 
     /// Removes an extended attribute from this inode.
     pub fn remove_xattr(&self, name: &LxStr) -> lx::Result<()> {
-        self.volume.remove_xattr(&*self.get_path(), name)
+        self.volume.remove_xattr(&self.get_path()?, name)
     }
 
     /// Gets a clone of the stored path.
-    pub fn clone_path(&self) -> PathBuf {
-        self.get_path().clone()
+    pub fn clone_path(&self) -> lx::Result<PathBuf> {
+        self.get_path()
     }
 
     /// The key used to deduplicate this inode in the `InodeMap`, so that
@@ -435,7 +555,7 @@ impl VirtioFsInode {
         if self.volume.supports_stable_file_id() {
             return DedupKey::Ino(self.volume_id(), self.inode_nr());
         }
-        DedupKey::Path(self.volume_id(), self.get_path().clone())
+        DedupKey::Path(self.volume_id(), self.path.read().clone())
     }
 
     /// The [`DedupKey::Path`] that a child named `name` of this inode would use,
@@ -459,14 +579,17 @@ impl VirtioFsInode {
         assert!(!name.as_bytes().contains(&b'/'), "child name contains '/'");
         assert!(name != "." && name != "..", "child name is '.' or '..'");
 
-        let mut path = self.clone_path();
+        let mut path = self.clone_path()?;
         path.push_lx(name)?;
         Ok(path)
     }
 
     /// Locks the path and returns the value.
-    fn get_path(&self) -> parking_lot::RwLockReadGuard<'_, PathBuf> {
-        self.path.read()
+    fn get_path(&self) -> lx::Result<PathBuf> {
+        match &self.names {
+            Some(names) => names.path(),
+            None => Ok(self.path.read().clone()),
+        }
     }
 }
 

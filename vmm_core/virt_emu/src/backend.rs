@@ -425,7 +425,7 @@ impl EmuProcessor<'_> {
 
     /// Native instrumentation counters, not total guest progress after uncounted execution.
     #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
-    pub fn native_diagnostics(&self) -> Result<x86_system::execute::native::Diagnostics, Error> {
+    pub fn native_diagnostics(&self) -> Result<x86_system::execute::x86::native::runtime::Diagnostics, Error> {
         let CpuLifecycle::Ready(core) = &self.state.cpu else {
             return Err(Error::Uninitialized);
         };

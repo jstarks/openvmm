@@ -10588,6 +10588,7 @@ dependencies = [
  "parking_lot",
  "pci_core",
  "task_control",
+ "thiserror 2.0.16",
  "tracelimit",
  "virtio",
  "virtio_resources",

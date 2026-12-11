@@ -88,7 +88,14 @@ describes the source definitions.
   accept `--hypervisor strudel`. This is a software CPU backend and is never
   auto-selected. Its supported boot profile is one VP, Linux direct boot,
   x2APIC supported (not forced on), no VMBus or Hyper-V enlightenments, and
-  no isolation. For example:
+  no isolation.
+
+  `--hypervisor strudel:code_cache_mib=2048` selects a positive native
+  code-generation budget in MiB (default 2048). This is a per-VM shared code
+  cache budget, not a limit on process RSS or guest RAM. It can be combined
+  with the backend's other parameters.
+
+  For example:
 
   ```sh
   openvmm --hypervisor strudel -p 1 -m 512M --x2apic supported --no-vmbus \

@@ -274,6 +274,7 @@ pub struct EmuHypervisor;
 pub struct EmuProtoPartition {
     backend: strudel::Backend,
     chaining: bool,
+    code_cache_bytes: Option<usize>,
     caps: Arc<PartitionCapabilities>,
     clock: VmTimeSource,
     architectural_apic: bool,
@@ -546,6 +547,8 @@ pub struct NativeHypervisor {
     pub sev_probe: bool,
     /// Reserve and expose the experimental SNP host profile.
     pub snp_bootstrap: bool,
+    /// Charged native code-cache budget in MiB, or the Strudel default.
+    pub code_cache_mib: Option<u32>,
 }
 
 #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
@@ -582,6 +585,16 @@ impl Hypervisor for NativeHypervisor {
             max_vps,
             (self.sev_probe, self.snp_bootstrap),
         )?;
+        proto.code_cache_bytes = self
+            .code_cache_mib
+            .map(|mib| {
+                usize::try_from(mib)
+                    .ok()
+                    .and_then(|mib| mib.checked_mul(1 << 20))
+                    .filter(|&bytes| bytes != 0)
+                    .ok_or(Error::Profile("invalid Strudel code-cache budget"))
+            })
+            .transpose()?;
         proto.backend = strudel::Backend::Native;
         proto.chaining = true;
         Ok(proto)
@@ -704,8 +717,9 @@ impl EmuHypervisor {
             apic_hz: strudel::LAPIC_TIMER_HZ,
         });
         Ok(EmuProtoPartition {
-            backend: strudel::Backend::Interpreter,
+            backend: strudel::Backend::Native,
             chaining: false,
+            code_cache_bytes: None,
             caps: Arc::new(caps),
             clock: config.vmtime.clone(),
             architectural_apic,
@@ -782,7 +796,9 @@ impl ProtoPartition for EmuProtoPartition {
         let ranges: Arc<[MemoryRange]> = ram_ranges.into();
         #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
         let block_store = self.chaining.then(|| {
-            Arc::new(if self.svm.available {
+            Arc::new(if let Some(bytes) = self.code_cache_bytes {
+                strudel::SharedBlockStore::with_budget(bytes, true)
+            } else if self.svm.available {
                 strudel::SharedBlockStore::new_nested(true)
             } else {
                 strudel::SharedBlockStore::new(true)

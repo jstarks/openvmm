@@ -23,6 +23,7 @@ impl vm_resource::ResolveResource<HypervisorKind, StrudelHandle> for StrudelReso
             virt_emu::backend::NativeHypervisor {
                 sev_probe: handle.sev_probe,
                 snp_bootstrap: handle.snp_bootstrap,
+                code_cache_mib: handle.code_cache_mib,
             },
         ))
     }

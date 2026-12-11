@@ -147,6 +147,7 @@ pub fn run_in_incubator(config: IncubatorConfig) -> anyhow::Result<IncubatorOutp
                         hypervisor_resources::StrudelHandle {
                             sev_probe: false,
                             snp_bootstrap: false,
+                            code_cache_mib: None,
                         }
                         .into_resource(),
                     )

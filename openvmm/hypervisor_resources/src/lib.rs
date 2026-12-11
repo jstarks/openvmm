@@ -93,6 +93,10 @@ pub struct StrudelHandle {
     pub sev_probe: bool,
     /// Enable the experimental contiguous RMP platform bootstrap.
     pub snp_bootstrap: bool,
+    /// Charged native code-cache budget in MiB; `None` uses Strudel's default.
+    ///
+    /// This does not limit total process memory or guest RAM.
+    pub code_cache_mib: Option<u32>,
 }
 
 impl ResourceId<HypervisorKind> for StrudelHandle {

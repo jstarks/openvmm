@@ -256,6 +256,7 @@ mod tests {
                     hypervisor_resources::StrudelHandle {
                         sev_probe: false,
                         snp_bootstrap: false,
+                        code_cache_mib: None,
                     }
                     .into_resource(),
                 )
@@ -265,6 +266,7 @@ mod tests {
                 hypervisor_resources::StrudelHandle {
                     sev_probe: false,
                     snp_bootstrap: false,
+                    code_cache_mib: None,
                 }
                 .into_resource();
             assert_eq!(config.hypervisor.as_ref().unwrap().id(), expected.id());

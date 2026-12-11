@@ -1073,11 +1073,15 @@ flags:
     ///   user_mode_apic       - use user-mode APIC emulator
     ///   no_enlightenments    - disable in-hypervisor enlightenments
     ///
+    /// Strudel parameters:
+    ///   code_cache_mib       - positive native code-cache budget in MiB (default 2048)
+    ///
     /// Examples:
     ///   --hypervisor whp
     ///   --hypervisor whp:user_mode_apic
     ///   --hypervisor whp:user_mode_apic,no_enlightenments
     ///   --hypervisor kvm
+    ///   --hypervisor strudel:code_cache_mib=2048
     #[clap(long)]
     pub hypervisor: Option<String>,
 

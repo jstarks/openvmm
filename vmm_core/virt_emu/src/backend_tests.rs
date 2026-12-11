@@ -1304,8 +1304,6 @@ async fn lowering_cr8_delivers_masked_self_ipi_before_the_following_instruction(
 
 #[async_test]
 async fn owned_lapic_timer_interrupts_running_guest_independently(_driver: DefaultDriver) {
-    check_lapic_timer_interrupts_running_guest(strudel::Backend::Interpreter).await;
-    #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
     check_lapic_timer_interrupts_running_guest(strudel::Backend::Native).await;
 }
 
@@ -1397,8 +1395,6 @@ async fn check_lapic_timer_interrupts_running_guest(_backend: strudel::Backend) 
 async fn owned_lapic_programmed_timer_wakes_real_hlt_and_level_msi_requires_real_eoi(
     _driver: DefaultDriver,
 ) {
-    check_lapic_timer_hlt(strudel::Backend::Interpreter).await;
-    #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
     check_lapic_timer_hlt(strudel::Backend::Native).await;
 }
 

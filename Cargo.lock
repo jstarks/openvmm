@@ -6411,7 +6411,6 @@ dependencies = [
  "tempfile",
  "test_with_tracing",
  "tracing",
- "virtio_resources",
  "vm_resource",
 ]
 

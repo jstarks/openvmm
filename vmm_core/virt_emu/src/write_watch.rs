@@ -138,6 +138,11 @@ impl WriteWatch {
         self.tracker.clone()
     }
 
+    /// Borrows the tracker without touching its shared reference count.
+    pub(crate) fn tracker_ref(&self) -> &WriteTracker {
+        &self.tracker
+    }
+
     /// Registers a whole physical page without accessing its backing bytes.
     ///
     /// The caller holds the exclusive mapping lease. Publication remains under

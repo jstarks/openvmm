@@ -211,7 +211,7 @@ impl PartitionMemory {
         watches: &crate::write_watch::WriteWatch,
     ) -> Result<CodePreparation, RamError> {
         let tracker = self.tracker.as_ref().ok_or(RamError::Untracked)?;
-        if !tracker.same_domain(&watches.tracker()) {
+        if !tracker.same_domain(watches.tracker_ref()) {
             return Err(RamError::TrackerMismatch);
         }
         let pending = self.pending_code_pages.take();
@@ -257,7 +257,7 @@ impl PartitionMemory {
             .filter(|&end| end > address)
             .ok_or(RamError::InvalidWatchRange)?;
         let tracker = self.tracker.as_ref().ok_or(RamError::Untracked)?;
-        if !tracker.same_domain(&watches.tracker()) {
+        if !tracker.same_domain(watches.tracker_ref()) {
             return Err(RamError::TrackerMismatch.into());
         }
         let mappings = self.change_mappings();

@@ -19,7 +19,7 @@ use guestmem::WriteTracker;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use virt::PartitionMemoryMap;
 use x86_system::memory::physical::{
     self as physical, AtomicOperation, AtomicResult, CodeToken, PhysicalRam,
@@ -98,11 +98,42 @@ use x86_system::ram_ranges::RamRange as Mapping;
 pub struct PartitionMemory {
     rmp: physical::RmpDomain,
     admission: Mutex<()>,
+    /// A mapping writer holds `admission` and is queueing for the write lease.
+    writer_admitting: AtomicBool,
     vp_controls: Vec<strudel::VpControl>,
     mappings: RwLock<Vec<Mapping>>,
     tracker: Option<WriteTracker>,
     code: RwLock<CodeObservations>,
-    pending_code_pages: Mutex<BTreeSet<u64>>,
+    pending_code_pages: PendingPages,
+}
+
+/// Pages awaiting watch preparation. The flag lets every batch skip the lock
+/// when nothing is pending; it is set after each insertion under the lock.
+#[derive(Debug, Default)]
+struct PendingPages {
+    pages: Mutex<BTreeSet<u64>>,
+    nonempty: AtomicBool,
+}
+
+impl PendingPages {
+    #[cfg(test)]
+    fn lock(&self) -> parking_lot::MutexGuard<'_, BTreeSet<u64>> {
+        self.pages.lock()
+    }
+
+    fn insert(&self, page: u64) -> bool {
+        let mut pages = self.pages.lock();
+        let inserted = pages.insert(page);
+        self.nonempty.store(true, Ordering::Release);
+        inserted
+    }
+
+    fn take(&self) -> BTreeSet<u64> {
+        if !self.nonempty.load(Ordering::Relaxed) || !self.nonempty.swap(false, Ordering::Acquire) {
+            return BTreeSet::new();
+        }
+        std::mem::take(&mut *self.pages.lock())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -148,10 +179,13 @@ impl PartitionMemory {
         // Don't let the VP consume the kick and reenter before we queue for
         // the exclusive lease. The gate is never held during guest execution.
         let _gate = self.admission.lock();
+        self.writer_admitting.store(true, Ordering::SeqCst);
         for control in &self.vp_controls {
             control.request_attention();
         }
-        self.mappings.write()
+        let mappings = self.mappings.write();
+        self.writer_admitting.store(false, Ordering::Release);
+        mappings
     }
 
     /// Creates an empty partition mapping table.
@@ -180,7 +214,7 @@ impl PartitionMemory {
         if !tracker.same_domain(&watches.tracker()) {
             return Err(RamError::TrackerMismatch);
         }
-        let pending = std::mem::take(&mut *self.pending_code_pages.lock());
+        let pending = self.pending_code_pages.take();
         let mut result = CodePreparation::default();
         if pending.is_empty() {
             return Ok(result);
@@ -270,8 +304,12 @@ impl PartitionMemory {
     }
 
     pub(crate) fn access_for(&self, vp: Option<usize>) -> NativeAccess<'_> {
-        let mappings = {
+        // Only a queueing writer requires readers to pass the gate. A reader
+        // that misses the flag starts its batch with the writer's kick pending.
+        let mappings = if self.writer_admitting.load(Ordering::SeqCst) {
             let _gate = self.admission.lock();
+            self.mappings.read()
+        } else {
             self.mappings.read()
         };
         NativeAccess {
@@ -390,7 +428,7 @@ pub struct NativeAccess<'a> {
     mappings: RwLockReadGuard<'a, Vec<Mapping>>,
     tracker: Option<&'a WriteTracker>,
     code: RwLockReadGuard<'a, CodeObservations>,
-    pending_code_pages: &'a Mutex<BTreeSet<u64>>,
+    pending_code_pages: &'a PendingPages,
     vp_control: Option<&'a strudel::VpControl>,
 }
 
@@ -410,7 +448,7 @@ impl NativeAccess<'_> {
                 &self.code.tokens,
                 |page| {
                     if self.tracker.is_some()
-                        && self.pending_code_pages.lock().insert(page)
+                        && self.pending_code_pages.insert(page)
                         && let Some(control) = self.vp_control
                     {
                         control.request_attention();
@@ -577,7 +615,7 @@ mod tests {
 
     struct PairFallback<'a, R> {
         ram: &'a R,
-        conflict: std::sync::atomic::AtomicBool,
+        conflict: AtomicBool,
     }
 
     impl<R: PhysicalRam> PhysicalRam for PairFallback<'_, R> {
@@ -1426,6 +1464,89 @@ mod tests {
             ram.read::<8>(u64::MAX - 3),
             Err(RangeError::Overflow)
         ));
+    }
+
+    #[test]
+    fn queueing_writer_blocks_new_readers_before_acquiring_the_write_lease() {
+        use std::sync::mpsc;
+        use std::task::{Context, Poll, Wake, Waker};
+        use std::time::Duration;
+
+        struct PauseAfterKick {
+            kicked: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Wake for PauseAfterKick {
+            fn wake(self: Arc<Self>) {
+                self.kicked.send(()).unwrap();
+                self.resume
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+        }
+
+        let watches = crate::write_watch::WriteWatch::default();
+        let control = strudel::VpControl::default();
+        let partition = PartitionMemory::for_vps(watches.tracker(), vec![control.clone()]);
+        let replacement_epoch = strudel::BindingEpoch::default();
+        let (kicked, kick_received) = mpsc::channel();
+        let (resume_kick, kick_resumed) = mpsc::channel();
+        let waker = Waker::from(Arc::new(PauseAfterKick {
+            kicked,
+            resume: Mutex::new(kick_resumed),
+        }));
+        assert_eq!(
+            control.poll_wake(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        );
+        let (writer_ready, writer_acquired) = mpsc::channel();
+        let (release_writer, writer_released) = mpsc::channel();
+        let (reader_started, reader_running) = mpsc::channel();
+        let (reader_done, reader_acquired) = mpsc::channel();
+        thread::scope(|scope| {
+            let partition = &partition;
+            let replacement_epoch = &replacement_epoch;
+            let writer = scope.spawn(move || {
+                let _lease = partition.change_mappings();
+                partition.code.write().binding_epoch = replacement_epoch.clone();
+                writer_ready.send(()).unwrap();
+                writer_released
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            });
+            // The real writer has posted attention but has not queued on mappings.
+            kick_received.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mappings_uncontended = partition.mappings.try_write().is_some();
+            let reader = scope.spawn(move || {
+                reader_started.send(()).unwrap();
+                let access = partition.access_for(Some(0));
+                reader_done
+                    .send(access.binding_epoch().same_generation(replacement_epoch))
+                    .unwrap();
+            });
+            reader_running.recv_timeout(Duration::from_secs(5)).unwrap();
+            let early = reader_acquired.recv_timeout(Duration::from_millis(100));
+            resume_kick.send(()).unwrap();
+            let acquired = writer_acquired.recv_timeout(Duration::from_secs(5));
+            release_writer.send(()).unwrap();
+            let bypassed = early.is_ok();
+            let observed_replacement = early.unwrap_or_else(|_| {
+                reader_acquired
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+            });
+            writer.join().unwrap();
+            reader.join().unwrap();
+            assert!(mappings_uncontended, "writer was already queued");
+            acquired.unwrap();
+            assert!(!bypassed, "reader bypassed the queueing writer's gate");
+            assert!(
+                observed_replacement,
+                "reader observed the old mapping epoch"
+            );
+        });
     }
 
     #[test]

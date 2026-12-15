@@ -1847,6 +1847,8 @@ impl AccessVpState for EmuStateAccess<'_> {
                 vp::MpState::Running
             },
             interrupt_shadow: core.shadow(),
+            nmi_pending: core.nmi_pending(),
+            nmi_masked: core.nmi_masked(),
             pending_interruption: core
                 .pending()
                 .map(|vector| vp::PendingInterruption::Interrupt { vector }),

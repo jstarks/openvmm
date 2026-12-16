@@ -14,7 +14,7 @@
 //! the mapping lease, and a host yield does not unhalt the guest.
 
 use crate::native_memory::{PartitionMemory, RamError};
-use crate::write_watch::{CodeCaptureError, Watched, WriteWatch};
+use crate::write_watch::{Watched, WriteWatch};
 use crate::{state_from_registers, update_registers};
 use hvdef::Vtl;
 use memory_range::MemoryRange;
@@ -299,6 +299,8 @@ enum CpuLifecycle {
 
 struct VpState {
     index: VpIndex,
+    /// Membership in the partition RAM's VP set.
+    ram_vp: x86_system::memory::physical::VpRegistration,
     timer: Arc<TimerWake>,
     clock_source: VmTimeSource,
     backend: strudel::Backend,
@@ -333,7 +335,6 @@ struct VpState {
 pub struct EmuProcessorBinder {
     state: VpState,
     ram: Arc<PartitionMemory>,
-    writes: WriteWatch,
     ram_ranges: Arc<[MemoryRange]>,
     caps: Arc<PartitionCapabilities>,
     control: Arc<Control>,
@@ -344,7 +345,6 @@ pub struct EmuProcessorBinder {
 pub struct EmuProcessor<'a> {
     state: &'a mut VpState,
     ram: Arc<PartitionMemory>,
-    writes: WriteWatch,
     ram_ranges: Arc<[MemoryRange]>,
     caps: Arc<PartitionCapabilities>,
     control: Arc<Control>,
@@ -785,17 +785,17 @@ impl ProtoPartition for EmuProtoPartition {
             }
         }
         let control = Arc::new(Control::new(self.architectural_apic, &self.apic_ids));
-        let ram = Arc::new(PartitionMemory::for_vps(
-            self.writes.tracker(),
-            control.vps.iter().map(|vp| vp.remote.clone()).collect(),
-        ));
+        let ranges: Arc<[MemoryRange]> = ram_ranges.into();
+        let ram = Arc::new(PartitionMemory::with_write_watch(&self.writes, {
+            let ranges = ranges.clone();
+            move |base| is_ram_page(&ranges, base)
+        }));
         let partition = EmuPartition {
             caps: self.caps.clone(),
             control: control.clone(),
             ram: ram.clone(),
             writes: self.writes.clone(),
         };
-        let ranges: Arc<[MemoryRange]> = ram_ranges.into();
         #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
         let block_store = self.chaining.then(|| {
             Arc::new(if let Some(bytes) = self.code_cache_bytes {
@@ -819,6 +819,7 @@ impl ProtoPartition for EmuProtoPartition {
                         fired: false.into(),
                         remote: control.vps[index].remote.clone(),
                     }),
+                    ram_vp: ram.register(control.vps[index].remote.clone()),
                     backend: self.backend,
                     chaining: self.chaining,
                     #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
@@ -850,7 +851,6 @@ impl ProtoPartition for EmuProtoPartition {
                     fault: None,
                 },
                 ram: ram.clone(),
-                writes: self.writes.clone(),
                 ram_ranges: ranges.clone(),
                 caps: self.caps.clone(),
                 control: control.clone(),
@@ -883,11 +883,8 @@ impl EmuPartition {
     /// instruction fetch permissions and current translation remain separate.
     /// This kicks a running VP and waits for its memory lease. Do not call
     /// from inside that lease or while holding the external write-registration gate.
-    pub fn capture_code<const N: usize>(
-        &self,
-        address: u64,
-    ) -> Result<Watched<[u8; N]>, CodeCaptureError> {
-        self.ram.capture_code(&self.writes, address)
+    pub fn capture_code<const N: usize>(&self, address: u64) -> Result<Watched<[u8; N]>, RamError> {
+        self.ram.capture_code(address)
     }
 
     /// Offers an already-selected vector, not an APIC/PIC arbitration interface.
@@ -1049,7 +1046,6 @@ impl BindProcessor for EmuProcessorBinder {
             clock: &mut self.clock,
             state: &mut self.state,
             ram: self.ram.clone(),
-            writes: self.writes.clone(),
             ram_ranges: self.ram_ranges.clone(),
             caps: self.caps.clone(),
             control: self.control.clone(),
@@ -1208,9 +1204,9 @@ impl EmuProcessor<'_> {
             } else {
                 core.set_entry_stop(checkpoint);
             }
-            let result = {
-                let access = self.ram.access_for(Some(vp.index() as usize));
-                let ram = access.ram();
+            let (result, preparation) = {
+                let lease = self.ram.enter(&self.state.ram_vp);
+                let ram = lease.ram();
                 let is_mmio = |address: u64, width: u8| {
                     (0..u64::from(width)).all(|offset| {
                         !self.ram_ranges.iter().any(|range| {
@@ -1218,27 +1214,11 @@ impl EmuProcessor<'_> {
                         })
                     })
                 };
-                let is_ram_page = |base: u64| {
-                    base.checked_add(4096).is_some_and(|end| {
-                        self.ram_ranges
-                            .iter()
-                            .any(|range| range.start() <= base && end <= range.end())
-                    })
-                };
+                let is_ram_page = lease.direct_pages();
                 let counted =
                     |batch: strudel::Batch| (batch.stop, Some((batch.retired, batch.delivered)));
-                if !COUNTED {
-                    #[expect(
-                        unsafe_code,
-                        reason = "the read lease pins the certified RAM bindings"
-                    )]
-                    // SAFETY: this read lease pins mappings and code watches.
-                    // Writers rotate the epoch under the exclusive lease. The
-                    // partition's RAM classification is immutable for its lifetime.
-                    let lease = unsafe {
-                        strudel::BindingLease::new(&ram, access.binding_epoch(), &is_ram_page)
-                    };
-                    core.run_fast_uncounted_with_binding_lease(&lease, is_mmio)
+                let result = if !COUNTED {
+                    core.run_fast_uncounted_with_binding_lease(&lease.binding_lease(), is_mmio)
                         .map(|stop| (stop, None))
                 } else {
                     #[cfg(test)]
@@ -1266,7 +1246,8 @@ impl EmuProcessor<'_> {
                     #[cfg(not(test))]
                     core.run_fast_with_ram_pages(&ram, is_mmio, is_ram_page)
                         .map(counted)
-                }
+                };
+                (result, lease.preparation())
             };
             let (batch_stop, counts) = match result {
                 Ok(batch) => batch,
@@ -1300,10 +1281,6 @@ impl EmuProcessor<'_> {
                     delivered,
                 };
             }
-            let preparation = match self.ram.prepare_code_pages(&self.writes) {
-                Ok(preparation) => preparation,
-                Err(error) => return Err(dev.fatal_error(Box::new(Error::Ram(error)))),
-            };
             let Some(prepared) = self
                 .state
                 .code_preparation
@@ -1599,6 +1576,15 @@ impl EmuStateAccess<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether the whole page at `base` is partition RAM rather than MMIO.
+fn is_ram_page(ranges: &[MemoryRange], base: u64) -> bool {
+    base.checked_add(4096).is_some_and(|end| {
+        ranges
+            .iter()
+            .any(|range| range.start() <= base && end <= range.end())
+    })
 }
 
 fn segment_state(segment: SegmentRegister) -> SegmentState {

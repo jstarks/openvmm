@@ -7,6 +7,7 @@ use sparse_mmap::SparseMapping;
 use std::sync::mpsc;
 use std::thread;
 use test_with_tracing::test;
+use x86_system::ram_ranges::Preparation;
 
 struct Memory {
     partition: PartitionMemory,
@@ -16,7 +17,7 @@ struct Memory {
 
 fn fixture(committed: bool) -> Memory {
     let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_tracker(watches.tracker());
+    let partition = PartitionMemory::with_write_watch(&watches, |_| true);
     let backing = SparseMapping::new(8192).unwrap();
     if committed {
         backing.alloc(0, 8192).unwrap();
@@ -35,11 +36,8 @@ fn request(memory: &Memory, address: u64) {
     assert!(access.ram().code_token(address, 1).is_none());
 }
 
-fn prepare(memory: &Memory) -> CodePreparation {
-    memory
-        .partition
-        .prepare_code_pages(&memory.watches)
-        .unwrap()
+fn prepare(memory: &Memory) -> Preparation {
+    memory.partition.prepare_code_pages()
 }
 
 fn token(memory: &Memory, address: u64) -> CodeToken {
@@ -71,7 +69,7 @@ fn normal_leases_share_a_domain_even_when_watches_are_added_or_renewed() {
 #[test]
 fn partitions_sharing_a_tracker_have_distinct_code_domains() {
     let memory = fixture(true);
-    let other = PartitionMemory::with_write_tracker(memory.watches.tracker());
+    let other = PartitionMemory::with_write_watch(&memory.watches, |_| true);
     assert!(!domain(&memory.partition).same_domain(&domain(&other)));
 }
 
@@ -83,14 +81,10 @@ fn cold_query_and_page_registration_do_not_read_backing() {
         let ram = access.ram();
         assert!(ram.code_token(0, 1).is_none());
         assert!(ram.code_token(4095, 1).is_none());
-        assert_eq!(
-            *memory.partition.pending_code_pages.lock(),
-            BTreeSet::from([0])
-        );
     }
     assert_eq!(
         prepare(&memory),
-        CodePreparation {
+        Preparation {
             prepared: 1,
             unavailable: 0,
         }
@@ -102,7 +96,8 @@ fn cold_query_and_page_registration_do_not_read_backing() {
     for _ in 0..32 {
         assert!(std::ptr::eq(first, ram.code_token(8, 15).unwrap()));
     }
-    assert!(memory.partition.pending_code_pages.lock().is_empty());
+    drop(access);
+    assert_eq!(prepare(&memory), Preparation::default());
 }
 
 #[test]
@@ -155,19 +150,27 @@ fn queries_qualify_the_exact_physical_span_without_normalizing_aliases() {
     ] {
         assert!(ram.code_token(address, length).is_none());
     }
-    assert!(memory.partition.pending_code_pages.lock().is_empty());
-    assert!(ram.code_token(4095, 1).is_some());
-    assert!(ram.code_token(4096, 1).is_none());
+    drop(access);
+    assert_eq!(prepare(&memory), Preparation::default());
+    {
+        let access = memory.partition.access();
+        let ram = access.ram();
+        assert!(ram.code_token(4095, 1).is_some());
+        assert!(ram.code_token(4096, 1).is_none());
+    }
     assert_eq!(
-        *memory.partition.pending_code_pages.lock(),
-        BTreeSet::from([4096])
+        prepare(&memory),
+        Preparation {
+            prepared: 1,
+            unavailable: 0,
+        }
     );
 }
 
 #[test]
 fn discontiguous_host_spans_and_unrepresentable_page_ends_stay_fresh() {
     let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_tracker(watches.tracker());
+    let partition = PartitionMemory::with_write_watch(&watches, |_| true);
     let backing = SparseMapping::new(8192).unwrap();
     // SAFETY: all mappings are removed before the reserved backing is dropped.
     unsafe {
@@ -182,13 +185,11 @@ fn discontiguous_host_spans_and_unrepresentable_page_ends_stay_fresh() {
         let access = partition.access();
         let ram = access.ram();
         assert!(ram.code_token(7, 2).is_none());
-        assert!(partition.pending_code_pages.lock().is_empty());
         assert!(ram.code_token(0, 1).is_none());
     }
-    assert!(partition.pending_code_pages.lock().is_empty());
     assert_eq!(
-        partition.prepare_code_pages(&watches).unwrap(),
-        CodePreparation {
+        partition.prepare_code_pages(),
+        Preparation {
             prepared: 0,
             unavailable: 0
         }
@@ -200,8 +201,8 @@ fn discontiguous_host_spans_and_unrepresentable_page_ends_stay_fresh() {
     {
         let access = partition.access();
         assert!(access.ram().code_token(last_page, 1).is_none());
-        assert!(partition.pending_code_pages.lock().is_empty());
     }
+    assert_eq!(partition.prepare_code_pages(), Preparation::default());
     partition.unmap_range(last_page, 4095).unwrap();
 }
 
@@ -218,7 +219,7 @@ fn unmap_discards_identity_and_pending_disappearance_is_unavailable() {
     assert!(!old_domain.same_domain(&domain(&memory.partition)));
     assert_eq!(
         prepare(&memory),
-        CodePreparation {
+        Preparation {
             prepared: 0,
             unavailable: 1,
         }
@@ -230,31 +231,16 @@ fn unmap_discards_identity_and_pending_disappearance_is_unavailable() {
             .map_range(memory.backing.as_ptr().cast(), 8192, 0, true, true)
     }
     .unwrap();
-    assert!(memory.partition.code.read().tokens.is_empty());
     request(&memory, 0);
     prepare(&memory);
     assert!(!token(&memory, 0).same_observation(&old));
 }
 
 #[test]
-fn untracked_queries_and_mismatched_preparation_publish_nothing() {
+fn untracked_queries_publish_nothing() {
     let partition = PartitionMemory::new();
     assert!(partition.access().ram().code_token(0, 1).is_none());
-    assert!(partition.pending_code_pages.lock().is_empty());
-    let memory = fixture(true);
-    request(&memory, 0);
-    assert!(matches!(
-        memory.partition.prepare_code_pages(&WriteWatch::default()),
-        Err(RamError::TrackerMismatch)
-    ));
-    assert!(memory.partition.code.read().tokens.is_empty());
-    assert_eq!(prepare(&memory).prepared, 1);
-    let translated =
-        PartitionMemory::with_write_tracker(memory.watches.tracker().with_offset(1).unwrap());
-    assert!(matches!(
-        translated.prepare_code_pages(&memory.watches),
-        Err(RamError::TrackerMismatch)
-    ));
+    assert_eq!(partition.prepare_code_pages(), Preparation::default());
 }
 
 #[test]

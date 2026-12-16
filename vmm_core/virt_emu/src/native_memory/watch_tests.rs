@@ -16,7 +16,7 @@ fn fixture(start: u64, size: usize, committed: usize) -> Memory {
     let backing = SparseMapping::new(size).unwrap();
     backing.alloc(0, committed).unwrap();
     let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_tracker(watches.tracker());
+    let partition = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
     // SAFETY: the owned reservation outlives all leases and mappings.
     unsafe { partition.map_range(backing.as_ptr().cast(), size, start, true, true) }.unwrap();
     Memory {
@@ -44,14 +44,11 @@ fn binding_epoch_tracks_backing_and_watches_not_ram_contents() {
     .unwrap();
     let remapped = epoch();
     assert!(!unmapped.same_generation(&remapped));
-    let _capture = m.partition.capture_code::<4>(&m.watches, 0).unwrap();
+    let _capture = m.partition.capture_code::<4>(0).unwrap();
     let captured = epoch();
     assert!(!remapped.same_generation(&captured));
     assert!(m.partition.access().ram().code_token(4096, 1).is_none());
-    assert_eq!(
-        m.partition.prepare_code_pages(&m.watches).unwrap().prepared,
-        1
-    );
+    assert_eq!(m.partition.prepare_code_pages().prepared, 1);
     assert!(!captured.same_generation(&epoch()));
 }
 
@@ -64,13 +61,8 @@ fn cpu_watch_downgrades_vtlb_fill_not_backing_permissions() {
             let lease = m.partition.access();
             assert!(lease.ram().direct_page(p).unwrap().writable());
         }
-        let token = m
-            .partition
-            .capture_code::<8>(&m.watches, start + 24)
-            .unwrap();
+        let token = m.partition.capture_code::<8>(start + 24).unwrap();
         let lease = m.partition.access();
-        assert_eq!(lease.mappings.len(), 1);
-        assert!(lease.mappings[0].writable);
         let ram = lease.ram();
         assert!(!ram.direct_page(p).unwrap().writable());
         assert!(ram.direct_page(p + 1).unwrap().writable());
@@ -103,8 +95,8 @@ fn failed_bulk_write_revokes_only_the_committed_prefix() {
             .map_range(m.backing.as_ptr().add(4096).cast(), 4096, 4096, false, true)
             .unwrap();
     }
-    let prefix = m.partition.capture_code::<4>(&m.watches, 4092).unwrap();
-    let suffix = m.partition.capture_code::<8>(&m.watches, 4096).unwrap();
+    let prefix = m.partition.capture_code::<4>(4092).unwrap();
+    let suffix = m.partition.capture_code::<8>(4096).unwrap();
     let access = m.partition.access();
     let ram = access.ram();
     assert_eq!(ram.write_bytes(4092, &[0xa5; 12]).unwrap_err().completed, 4);
@@ -123,10 +115,9 @@ fn capture_excludes_old_writable_leases_and_unmap_discards_range_watch() {
         let m = &m;
         let child = s.spawn(move || {
             started.send(()).unwrap();
-            m.partition.capture_code::<8>(&m.watches, 4096).unwrap()
+            m.partition.capture_code::<8>(4096).unwrap()
         });
         wait.recv().unwrap();
-        assert!(m.partition.mappings.try_write().is_none());
         lease.ram().write(4096, 7u64.to_le_bytes()).unwrap();
         drop(lease);
         child.join().unwrap()
@@ -142,7 +133,7 @@ fn capture_excludes_old_writable_leases_and_unmap_discards_range_watch() {
 fn failed_capture_installs_no_cpu_watch() {
     let m = fixture(0, 8192, 4096);
     for addr in [4092, 4096, 8192, u64::MAX] {
-        assert!(m.partition.capture_code::<8>(&m.watches, addr).is_err());
+        assert!(m.partition.capture_code::<8>(addr).is_err());
     }
     assert!(
         m.partition
@@ -169,7 +160,7 @@ fn leased_copy_preserves_prefix_across_read_only_and_discontiguous_ranges() {
     }
     m.backing.write_at(2044, &[3; 4]).unwrap();
     m.backing.write_at(4096, &[9; 4]).unwrap();
-    let observed = m.partition.capture_code::<8>(&m.watches, 2044).unwrap();
+    let observed = m.partition.capture_code::<8>(2044).unwrap();
     assert_eq!(*observed.value(), [3, 3, 3, 3, 9, 9, 9, 9]);
     let lease = m.partition.access();
     let ram = lease.ram();

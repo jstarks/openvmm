@@ -14,10 +14,9 @@
 //! the mapping lease, and a host yield does not unhalt the guest.
 
 use crate::native_memory::{PartitionMemory, RamError};
-use crate::write_watch::{CodeCaptureError, Watched, WriteWatch};
+use crate::write_watch::{Watched, WriteWatch};
 use crate::{state_from_registers, update_registers};
 use hvdef::Vtl;
-use memory_range::MemoryRange;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -319,7 +318,6 @@ struct VpState {
     cpu: CpuLifecycle,
     started: bool,
     progress: Option<CompletedBatchProgress>,
-    code_preparation: CodePreparationDiagnostics,
     checkpoint: Option<u64>,
     checkpoint_guest: bool,
     svm_exit_checkpoint: Option<(u64, u8)>,
@@ -333,8 +331,6 @@ struct VpState {
 pub struct EmuProcessorBinder {
     state: VpState,
     ram: Arc<PartitionMemory>,
-    writes: WriteWatch,
-    ram_ranges: Arc<[MemoryRange]>,
     caps: Arc<PartitionCapabilities>,
     control: Arc<Control>,
     clock: VmTimeAccess,
@@ -344,8 +340,6 @@ pub struct EmuProcessorBinder {
 pub struct EmuProcessor<'a> {
     state: &'a mut VpState,
     ram: Arc<PartitionMemory>,
-    writes: WriteWatch,
-    ram_ranges: Arc<[MemoryRange]>,
     caps: Arc<PartitionCapabilities>,
     control: Arc<Control>,
     clock: &'a mut VmTimeAccess,
@@ -447,7 +441,16 @@ impl EmuProcessor<'_> {
 
     /// Reports cold registration separately from guest execution progress.
     pub fn code_preparation_diagnostics(&self) -> CodePreparationDiagnostics {
-        self.state.code_preparation
+        match &self.state.cpu {
+            CpuLifecycle::Ready(core) => {
+                let preparation = core.code_preparation();
+                CodePreparationDiagnostics {
+                    prepared: preparation.prepared as u64,
+                    unavailable: preparation.unavailable as u64,
+                }
+            }
+            CpuLifecycle::Importing(_) => CodePreparationDiagnostics::default(),
+        }
     }
 
     #[cfg(test)]
@@ -785,9 +788,12 @@ impl ProtoPartition for EmuProtoPartition {
             }
         }
         let control = Arc::new(Control::new(self.architectural_apic, &self.apic_ids));
-        let ram = Arc::new(PartitionMemory::for_vps(
-            self.writes.tracker(),
-            control.vps.iter().map(|vp| vp.remote.clone()).collect(),
+        let ram = Arc::new(PartitionMemory::with_write_watch(
+            &self.writes,
+            ram_ranges
+                .iter()
+                .map(|range| range.start()..range.end())
+                .collect::<Vec<_>>(),
         ));
         let partition = EmuPartition {
             caps: self.caps.clone(),
@@ -795,7 +801,6 @@ impl ProtoPartition for EmuProtoPartition {
             ram: ram.clone(),
             writes: self.writes.clone(),
         };
-        let ranges: Arc<[MemoryRange]> = ram_ranges.into();
         #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
         let block_store = self.chaining.then(|| {
             Arc::new(if let Some(bytes) = self.code_cache_bytes {
@@ -840,7 +845,6 @@ impl ProtoPartition for EmuProtoPartition {
                     })),
                     started: false,
                     progress: Some(CompletedBatchProgress::default()),
-                    code_preparation: CodePreparationDiagnostics::default(),
                     #[cfg(feature = "perf")]
                     profile: None,
                     checkpoint: None,
@@ -850,8 +854,6 @@ impl ProtoPartition for EmuProtoPartition {
                     fault: None,
                 },
                 ram: ram.clone(),
-                writes: self.writes.clone(),
-                ram_ranges: ranges.clone(),
                 caps: self.caps.clone(),
                 control: control.clone(),
             })
@@ -883,11 +885,8 @@ impl EmuPartition {
     /// instruction fetch permissions and current translation remain separate.
     /// This kicks a running VP and waits for its memory lease. Do not call
     /// from inside that lease or while holding the external write-registration gate.
-    pub fn capture_code<const N: usize>(
-        &self,
-        address: u64,
-    ) -> Result<Watched<[u8; N]>, CodeCaptureError> {
-        self.ram.capture_code(&self.writes, address)
+    pub fn capture_code<const N: usize>(&self, address: u64) -> Result<Watched<[u8; N]>, RamError> {
+        self.ram.capture_code(address)
     }
 
     /// Offers an already-selected vector, not an APIC/PIC arbitration interface.
@@ -1049,8 +1048,6 @@ impl BindProcessor for EmuProcessorBinder {
             clock: &mut self.clock,
             state: &mut self.state,
             ram: self.ram.clone(),
-            writes: self.writes.clone(),
-            ram_ranges: self.ram_ranges.clone(),
             caps: self.caps.clone(),
             control: self.control.clone(),
         })
@@ -1097,7 +1094,7 @@ impl inspect::InspectMut for EmuProcessor<'_> {
                 )
                 .field(
                     "code_preparation",
-                    inspect::AsDebug(self.state.code_preparation),
+                    inspect::AsDebug(self.code_preparation_diagnostics()),
                 )
                 .field(
                     "apic_diagnostics",
@@ -1209,47 +1206,20 @@ impl EmuProcessor<'_> {
                 core.set_entry_stop(checkpoint);
             }
             let result = {
-                let access = self.ram.access_for(Some(vp.index() as usize));
-                let ram = access.ram();
-                let is_mmio = |address: u64, width: u8| {
-                    (0..u64::from(width)).all(|offset| {
-                        !self.ram_ranges.iter().any(|range| {
-                            address + offset >= range.start() && address + offset < range.end()
-                        })
-                    })
-                };
-                let is_ram_page = |base: u64| {
-                    base.checked_add(4096).is_some_and(|end| {
-                        self.ram_ranges
-                            .iter()
-                            .any(|range| range.start() <= base && end <= range.end())
-                    })
-                };
+                let partition = self.ram.partition();
                 let counted =
                     |batch: strudel::Batch| (batch.stop, Some((batch.retired, batch.delivered)));
                 if !COUNTED {
-                    #[expect(
-                        unsafe_code,
-                        reason = "the read lease pins the certified RAM bindings"
-                    )]
-                    // SAFETY: this read lease pins mappings and code watches.
-                    // Writers rotate the epoch under the exclusive lease. The
-                    // partition's RAM classification is immutable for its lifetime.
-                    let lease = unsafe {
-                        strudel::BindingLease::new(&ram, access.binding_epoch(), &is_ram_page)
-                    };
-                    core.run_fast_uncounted_with_binding_lease(&lease, is_mmio)
-                        .map(|stop| (stop, None))
+                    core.run_fast_uncounted(partition).map(|stop| (stop, None))
                 } else {
                     #[cfg(test)]
                     if self.state.observed {
                         core.run(
-                            &ram,
+                            partition,
                             strudel::RunBudget {
                                 memory_effects: 64,
                                 steps: 64,
                             },
-                            is_mmio,
                             |boundary| {
                                 !self.state.boundary_in_batch
                                     || boundary.last_lapic_delivery().is_some()
@@ -1260,12 +1230,10 @@ impl EmuProcessor<'_> {
                         )
                         .map(counted)
                     } else {
-                        core.run_fast_with_ram_pages(&ram, is_mmio, is_ram_page)
-                            .map(counted)
+                        core.run_fast(partition).map(counted)
                     }
                     #[cfg(not(test))]
-                    core.run_fast_with_ram_pages(&ram, is_mmio, is_ram_page)
-                        .map(counted)
+                    core.run_fast(partition).map(counted)
                 }
             };
             let (batch_stop, counts) = match result {
@@ -1300,30 +1268,6 @@ impl EmuProcessor<'_> {
                     delivered,
                 };
             }
-            let preparation = match self.ram.prepare_code_pages(&self.writes) {
-                Ok(preparation) => preparation,
-                Err(error) => return Err(dev.fatal_error(Box::new(Error::Ram(error)))),
-            };
-            let Some(prepared) = self
-                .state
-                .code_preparation
-                .prepared
-                .checked_add(preparation.prepared as u64)
-            else {
-                return Err(dev.fatal_error(Box::new(Error::ProgressExhausted)));
-            };
-            let Some(unavailable) = self
-                .state
-                .code_preparation
-                .unavailable
-                .checked_add(preparation.unavailable as u64)
-            else {
-                return Err(dev.fatal_error(Box::new(Error::ProgressExhausted)));
-            };
-            self.state.code_preparation = CodePreparationDiagnostics {
-                prepared,
-                unavailable,
-            };
             #[cfg(feature = "perf")]
             if COUNTED
                 && let (Some(profile), Some(progress)) =

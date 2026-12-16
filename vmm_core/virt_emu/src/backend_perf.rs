@@ -152,7 +152,7 @@ fn mapping(operations: u64, mut control: impl FnMut(bool) -> Result<()>) -> Resu
     let backing = sparse_mmap::SparseMapping::new(2 << 20)?;
     backing.alloc(0, 2 << 20)?;
     let watches = WriteWatch::default();
-    let memory = PartitionMemory::with_write_tracker(watches.tracker());
+    let memory = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
     for start in [0, 1 << 20] {
         // SAFETY: the reservation outlives memory and each disjoint range.
         #[expect(
@@ -176,7 +176,7 @@ fn mapping(operations: u64, mut control: impl FnMut(bool) -> Result<()>) -> Resu
             ensure!(ram.code_token(page * 4096, 1).is_none());
         }
     }
-    ensure!(memory.prepare_code_pages(&watches)?.prepared == 64);
+    ensure!(memory.prepare_code_pages().prepared == 64);
     let lease = memory.access();
     let ram = lease.ram();
     let mut sum = 0u64;
@@ -223,7 +223,7 @@ fn tlb<const KIND: u8>(
     ] {
         memory.write_plain(address, &value)?;
     }
-    let mappings = PartitionMemory::with_write_tracker(WriteWatch::default().tracker());
+    let mappings = PartitionMemory::with_write_watch(&WriteWatch::default(), vec![0..u64::MAX]);
     // SAFETY: backing remains allocated until the mappings and access lease drop.
     // UNSAFETY: Installs the benchmark's owned memory in the CPU partition view.
     #[expect(unsafe_code)]

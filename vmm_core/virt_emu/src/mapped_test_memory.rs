@@ -99,7 +99,7 @@ impl MappedTestMemory<PartitionMemory> {
     pub fn fixture(bytes: &[u8]) -> Self {
         Self::new(Arc::new(PartitionMemory::new()), bytes)
     }
-    pub fn access(&self) -> crate::native_memory::NativeAccess<'_> {
+    pub fn access(&self) -> x86_system::ram_ranges::Access<'_> {
         self.map.access()
     }
     /// Retry tests can omit part of the same backing for exactly one run,
@@ -107,7 +107,7 @@ impl MappedTestMemory<PartitionMemory> {
     pub fn with_hole<T>(
         &self,
         hole: std::ops::Range<u64>,
-        run: impl FnOnce(&crate::native_memory::NativeAccess<'_>) -> T,
+        run: impl FnOnce(&x86_system::ram_ranges::Access<'_>) -> T,
     ) -> T {
         assert!(hole.start < hole.end && hole.end <= self.size);
         let (ptr, _) = self.memory.full_mapping().unwrap();

@@ -3,30 +3,32 @@
 
 //! Scoped native x86-64 access to partition-provided coherent WB mappings.
 //!
-//! The partition's mapping owner reserves backing until synchronous unmap has
-//! returned. Each synchronous CPU batch holds one shared mapping lease, never
-//! across an await. Concurrent CPU batches and external DMA share the backing;
-//! mapping changes wait for all leases, not for individual memory operations.
-//! Registration drains old leases before capture. Strudel manages CPU write
-//! observations; the backing tracker reports external writes.
+//! Strudel's `PartitionRam` owns the mapping table, code observations and VP
+//! quiescence: mapping changes and code captures stop every VP, and running
+//! VPs read the table without locks. This adapter adds OpenVMM's mapping
+//! policy and the external write tracker. The partition's mapping owner
+//! reserves backing until synchronous unmap has returned.
 
 // UNSAFETY: partition-owned reservations are accessed only under a mapping lease,
 // without creating Rust references. CPU accesses go through Strudel's lease;
 // explicit diagnostic captures use a fault-recovering copy.
 #![allow(unsafe_code)]
 
+use crate::write_watch::{Watched, WriteWatch};
 use guestmem::WriteTracker;
-use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::Arc;
+use std::sync::atomic::{Ordering, fence};
 use virt::PartitionMemoryMap;
-use x86_system::memory::physical::{
-    self as physical, AtomicOperation, AtomicResult, CodeToken, PhysicalRam,
-};
+use x86_system::memory::physical;
 #[cfg(test)]
-use x86_system::memory::physical::{AtomicBitUpdate, AtomicUpdate, CopyErrorKind};
-use x86_system::ram_ranges::RangeError;
+use x86_system::memory::physical::{
+    AtomicBitUpdate, AtomicOperation, AtomicResult, AtomicUpdate, CodeToken, CopyErrorKind,
+    PhysicalRam,
+};
+use x86_system::ram_ranges::{
+    self as ram_ranges, Access, CaptureError, PartitionRam, RamRange as Mapping, RangeError,
+};
 
 /// Failure of the physical RAM interface, not an architectural guest exception.
 #[derive(Debug, thiserror::Error)]
@@ -34,18 +36,12 @@ pub enum RamError {
     /// The requested capture is not covered by a valid mapping.
     #[error(transparent)]
     Range(#[from] RangeError),
-    /// The requested range wraps the address space.
-    #[error("physical address range overflow")]
-    AddressOverflow,
     /// Code watches need a nonempty, ordered physical range.
     #[error("empty or reversed code watch range")]
     InvalidWatchRange,
     /// This mapping table was constructed without write observation.
     #[error("code watching requires a write tracker")]
     Untracked,
-    /// Preparation must use this table's canonical write tracker.
-    #[error("code preparation uses a different write tracker")]
-    TrackerMismatch,
     /// The reserved backing could not be accessed. No recovery is invented.
     #[error("accessing physical RAM")]
     Memory(#[from] trycopy::MemoryError),
@@ -80,215 +76,123 @@ pub enum MapError {
     NonExecutable,
 }
 
-use x86_system::ram_ranges::RamRange as Mapping;
+impl From<ram_ranges::MapError> for MapError {
+    fn from(error: ram_ranges::MapError) -> Self {
+        match error {
+            ram_ranges::MapError::Empty => Self::Empty,
+            ram_ranges::MapError::InvalidRange => Self::InvalidRange,
+            ram_ranges::MapError::Misaligned => Self::Misaligned,
+            ram_ranges::MapError::Overlap => Self::Overlap,
+            ram_ranges::MapError::HostAlias => Self::HostAlias,
+            ram_ranges::MapError::PartialUnmap => Self::PartialUnmap,
+        }
+    }
+}
 
 /// Partition mapping metadata, not an owner of the underlying allocation.
 ///
 /// The unsafe mapping API requires the caller to reserve shared WB backing
-/// until `unmap_range` returns (or this object is destroyed). Unmap drains all
-/// active leases before returning, so the owner can then reclaim the backing.
-/// `PhysicalRam` has no execute access tag, so non-executable mappings are
-/// rejected rather than silently permitting instruction fetch. Guest execute
-/// permission never changes host executable permissions.
+/// until `unmap_range` returns (or this object is destroyed). Unmap stops
+/// every VP and waits for other leases before returning, so the owner can
+/// then reclaim the backing. `PhysicalRam` has no execute access tag, so
+/// non-executable mappings are rejected rather than silently permitting
+/// instruction fetch. Guest execute permission never changes host executable
+/// permissions.
 ///
 /// Tracked tables reject overlapping host virtual ranges. The trusted partition
 /// mapper must also avoid distinct virtual aliases of the same backing: raw
 /// pointers cannot identify those aliases.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PartitionMemory {
-    rmp: physical::RmpDomain,
-    admission: Mutex<()>,
-    /// A mapping writer holds `admission` and is queueing for the write lease.
-    writer_admitting: AtomicBool,
-    vp_controls: Vec<strudel::VpControl>,
-    mappings: RwLock<Vec<Mapping>>,
+    ram: PartitionRam,
     tracker: Option<WriteTracker>,
-    code: RwLock<CodeObservations>,
-    pending_code_pages: PendingPages,
 }
 
-/// Pages awaiting watch preparation. The flag lets every batch skip the lock
-/// when nothing is pending; it is set after each insertion under the lock.
-#[derive(Debug, Default)]
-struct PendingPages {
-    pages: Mutex<BTreeSet<u64>>,
-    nonempty: AtomicBool,
-}
-
-impl PendingPages {
-    #[cfg(test)]
-    fn lock(&self) -> parking_lot::MutexGuard<'_, BTreeSet<u64>> {
-        self.pages.lock()
+impl Default for PartitionMemory {
+    fn default() -> Self {
+        Self::new()
     }
-
-    fn insert(&self, page: u64) -> bool {
-        let mut pages = self.pages.lock();
-        let inserted = pages.insert(page);
-        self.nonempty.store(true, Ordering::Release);
-        inserted
-    }
-
-    fn take(&self) -> BTreeSet<u64> {
-        if !self.nonempty.load(Ordering::Relaxed) || !self.nonempty.swap(false, Ordering::Acquire) {
-            return BTreeSet::new();
-        }
-        std::mem::take(&mut *self.pages.lock())
-    }
-}
-
-#[derive(Debug, Default)]
-struct CodeObservations {
-    binding_epoch: strudel::BindingEpoch,
-    domain: strudel::CodeDomain,
-    tokens: physical::CpuCodePages,
-}
-
-impl CodeObservations {
-    fn remove_range(&mut self, range: Range<u64>) {
-        self.binding_epoch = Default::default();
-        // Mapping changes need not revoke the underlying write watch. Cached
-        // observations must not authorize its old span under the new mapping.
-        if self.tokens.remove_range(range) {
-            self.domain = strudel::CodeDomain::default();
-        }
-    }
-}
-
-/// Outcome of preparing the physical code pages requested by previous batches.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct CodePreparation {
-    /// Pages with a current watched identity after preparation.
-    pub(crate) prepared: usize,
-    /// Pages whose complete backing disappeared or is not representable.
-    pub(crate) unavailable: usize,
 }
 
 impl PartitionMemory {
-    pub(crate) fn rmp_domain(&self) -> &physical::RmpDomain {
-        &self.rmp
-    }
-
-    pub(crate) fn for_vps(tracker: WriteTracker, vp_controls: Vec<strudel::VpControl>) -> Self {
-        Self {
-            vp_controls,
-            ..Self::with_write_tracker(tracker)
-        }
-    }
-
-    fn change_mappings(&self) -> RwLockWriteGuard<'_, Vec<Mapping>> {
-        // Don't let the VP consume the kick and reenter before we queue for
-        // the exclusive lease. The gate is never held during guest execution.
-        let _gate = self.admission.lock();
-        self.writer_admitting.store(true, Ordering::SeqCst);
-        for control in &self.vp_controls {
-            control.request_attention();
-        }
-        let mappings = self.mappings.write();
-        self.writer_admitting.store(false, Ordering::Release);
-        mappings
-    }
-
-    /// Creates an empty partition mapping table.
+    /// Creates an empty partition mapping table without write observation,
+    /// treating every guest physical address as RAM.
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates an empty table sharing external write observation.
-    pub fn with_write_tracker(tracker: WriteTracker) -> Self {
         Self {
-            mappings: RwLock::new(Vec::new()),
-            tracker: Some(tracker),
-            ..Self::default()
+            ram: PartitionRam::new(None, vec![0..u64::MAX]),
+            tracker: None,
         }
     }
 
-    /// Prepares identities between CPU batches without fetching code bytes.
-    ///
-    /// Pending requests are drained before waiting for a mapping write lease:
-    /// active batches may still enqueue requests while that lease is waiting.
-    pub(crate) fn prepare_code_pages(
-        &self,
-        watches: &crate::write_watch::WriteWatch,
-    ) -> Result<CodePreparation, RamError> {
-        let tracker = self.tracker.as_ref().ok_or(RamError::Untracked)?;
-        if !tracker.same_domain(watches.tracker_ref()) {
-            return Err(RamError::TrackerMismatch);
+    /// Creates an empty table observing external writes through `watches`.
+    /// `layout` lists the guest physical RAM ranges for the table's lifetime;
+    /// every other address is MMIO.
+    pub(crate) fn with_write_watch(
+        watches: &WriteWatch,
+        layout: impl Into<Box<[Range<u64>]>>,
+    ) -> Self {
+        Self {
+            ram: PartitionRam::new(Some(Arc::new(watches.clone())), layout),
+            tracker: Some(watches.tracker()),
         }
-        let pending = self.pending_code_pages.take();
-        let mut result = CodePreparation::default();
-        if pending.is_empty() {
-            return Ok(result);
-        }
-        let mappings = self.change_mappings();
-        for page in pending {
-            page.checked_add(4096).ok_or(RamError::AddressOverflow)?;
-            match Mapping::span(&mappings, page, 4096, false) {
-                Ok(_) => {}
-                Err(RangeError::Unmapped(_) | RangeError::Split(_)) => {
-                    result.unavailable += 1;
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            }
-            if self.code.read().tokens.token(page).is_none() {
-                watches.capture_page(page, |watch| {
-                    let mut code = self.code.write();
-                    code.binding_epoch = Default::default();
-                    code.tokens.install(page, watch);
-                })?;
-            }
-            result.prepared += 1;
-        }
-        Ok(result)
     }
 
-    /// Revokes old CPU batches, marks physical pages, and captures code.
-    ///
-    /// Lock order is mapping lease, external tracker, then observer state.
-    /// The tracker excludes DMA during capture. The exclusive mapping lease
-    /// excludes CPU writes through publication into Strudel's watch registry.
+    pub(crate) fn rmp_domain(&self) -> &physical::RmpDomain {
+        self.ram.rmp_domain()
+    }
+
+    /// The partition that VPs run on.
+    pub fn partition(&self) -> &PartitionRam {
+        &self.ram
+    }
+
+    /// Prepares the code pages missed by earlier leases.
+    #[cfg(any(test, feature = "perf"))]
+    pub(crate) fn prepare_code_pages(&self) -> physical::Preparation {
+        self.ram.prepare()
+    }
+
+    /// Stops every VP and external writer, captures code and records a
+    /// watched observation of it.
     pub(crate) fn capture_code<const N: usize>(
         &self,
-        watches: &crate::write_watch::WriteWatch,
         address: u64,
-    ) -> Result<crate::write_watch::Watched<[u8; N]>, crate::write_watch::CodeCaptureError> {
+    ) -> Result<Watched<[u8; N]>, RamError> {
         let end = address
             .checked_add(N as u64)
             .filter(|&end| end > address)
             .ok_or(RamError::InvalidWatchRange)?;
-        let tracker = self.tracker.as_ref().ok_or(RamError::Untracked)?;
-        if !tracker.same_domain(watches.tracker_ref()) {
-            return Err(RamError::TrackerMismatch.into());
-        }
-        let mappings = self.change_mappings();
         trycopy::initialize_try_copy();
-        let captured = watches.capture(address..end, || {
-            let mut bytes = [0; N];
-            let mut copied = 0;
-            while copied < N {
-                let at = address + copied as u64;
-                let mapping = Mapping::region(&mappings, at)?;
-                let count = (N - copied).min((mapping.end - at) as usize);
-                let src = mapping.data.wrapping_add((at - mapping.start) as usize);
-                // SAFETY: the mapping lease pins this extent, and the DMA
-                // gate excludes external writes. A host fault aborts capture.
-                unsafe {
-                    trycopy::try_copy(src, bytes[copied..].as_mut_ptr(), count)?;
+        let (bytes, watch) = self
+            .ram
+            .capture(address..end, |mappings| {
+                let mut bytes = [0; N];
+                let mut copied = 0;
+                while copied < N {
+                    let at = address + copied as u64;
+                    let mapping = Mapping::region(mappings, at)?;
+                    let count = (N - copied).min((mapping.end - at) as usize);
+                    let src = mapping.data.wrapping_add((at - mapping.start) as usize);
+                    // SAFETY: every VP is stopped and the mappings are pinned;
+                    // external writers are excluded. A host fault aborts capture.
+                    unsafe {
+                        trycopy::try_copy(src, bytes[copied..].as_mut_ptr(), count)?;
+                    }
+                    copied += count;
                 }
-                copied += count;
-            }
-            Ok::<_, RamError>(bytes)
-        })?;
-        let mut code = self.code.write();
-        code.binding_epoch = Default::default();
-        code.tokens.observe_range(address..end, captured.validity());
-        Ok(captured)
+                Ok::<_, RamError>(bytes)
+            })
+            .map_err(|error| match error {
+                CaptureError::InvalidRange => RamError::InvalidWatchRange,
+                CaptureError::Untracked => RamError::Untracked,
+                CaptureError::Read(error) => error,
+            })?;
+        Ok(Watched::new(bytes, watch))
     }
 
-    /// Leases the mappings for one synchronous CPU batch.
+    /// Borrows the mappings from a thread that is not running a VP.
     ///
-    /// Drop the lease before awaiting or calling map/unmap on this table.
-    /// Readers may coexist; no exclusive CPU execution lock is acquired.
+    /// Drop the access before awaiting or calling map/unmap on this table.
     ///
     /// ```
     /// let memory = virt_emu::native_memory::PartitionMemory::new();
@@ -299,27 +203,8 @@ impl PartitionMemory {
     /// }
     /// // Mapping changes or asynchronous work may now proceed.
     /// ```
-    pub fn access(&self) -> NativeAccess<'_> {
-        self.access_for(None)
-    }
-
-    pub(crate) fn access_for(&self, vp: Option<usize>) -> NativeAccess<'_> {
-        // Only a queueing writer requires readers to pass the gate. A reader
-        // that misses the flag starts its batch with the writer's kick pending.
-        let mappings = if self.writer_admitting.load(Ordering::SeqCst) {
-            let _gate = self.admission.lock();
-            self.mappings.read()
-        } else {
-            self.mappings.read()
-        };
-        NativeAccess {
-            rmp: &self.rmp,
-            mappings,
-            tracker: self.tracker.as_ref(),
-            code: self.code.read(),
-            pending_code_pages: &self.pending_code_pages,
-            vp_control: vp.and_then(|i| self.vp_controls.get(i)),
-        }
+    pub fn access(&self) -> Access<'_> {
+        self.ram.access()
     }
 
     /// Orders RAM, not translation invalidation or device-I/O completion.
@@ -346,12 +231,6 @@ impl PartitionMemoryMap for PartitionMemory {
         let end = addr
             .checked_add(u64::try_from(size).map_err(|_| MapError::InvalidRange)?)
             .ok_or(MapError::InvalidRange)?;
-        if data.is_null() || (data as usize).checked_add(size).is_none() {
-            return Err(MapError::InvalidRange.into());
-        }
-        if (data as usize & 7) != (addr as usize & 7) {
-            return Err(MapError::Misaligned.into());
-        }
         if let Some(tracker) = &self.tracker {
             // Validate once before insertion so notification cannot fail after
             // a committed scalar or exact-prefix copy due to address overflow.
@@ -359,47 +238,23 @@ impl PartitionMemoryMap for PartitionMemory {
                 .with_offset(end)
                 .map_err(|_| MapError::InvalidObserverRange)?;
         }
-        let mut mappings = self.change_mappings();
-        let index = mappings.partition_point(|mapping| mapping.start < addr);
-        if index != 0 && mappings[index - 1].end > addr
-            || index < mappings.len() && mappings[index].start < end
-        {
-            return Err(MapError::Overlap.into());
-        }
-        if self.tracker.is_some()
-            && mappings.iter().any(|mapping| {
-                (data as usize) < mapping.data as usize + (mapping.end - mapping.start) as usize
-                    && (mapping.data as usize) < data as usize + size
-            })
-        {
-            return Err(MapError::HostAlias.into());
-        }
-        mappings.insert(
-            index,
-            Mapping {
+        // SAFETY: the caller reserves populated coherent WB backing until a
+        // covering unmap returns or this table drops.
+        unsafe {
+            self.ram.map(Mapping {
                 start: addr,
                 end,
                 data,
                 writable,
-            },
-        );
-        self.code.write().remove_range(addr..end);
+            })
+        }
+        .map_err(MapError::from)?;
         Ok(())
     }
 
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
         let end = addr.checked_add(size).ok_or(MapError::InvalidRange)?;
-        let mut mappings = self.change_mappings();
-        if size == 0 {
-            return Ok(());
-        }
-        if mappings.iter().any(|mapping| {
-            mapping.start < end && addr < mapping.end && (mapping.start < addr || end < mapping.end)
-        }) {
-            return Err(MapError::PartialUnmap.into());
-        }
-        mappings.retain(|mapping| !(addr <= mapping.start && mapping.end <= end));
-        self.code.write().remove_range(addr..end);
+        self.ram.unmap(addr..end).map_err(MapError::from)?;
         Ok(())
     }
 
@@ -417,142 +272,6 @@ impl PartitionMemoryMap for PartitionMemory {
     }
 }
 
-/// Read-side mapping lease for a synchronous CPU batch.
-///
-/// This guard is not Send. Drop it before awaiting or changing mappings.
-/// `ram()` lends the ranges to Strudel; backing accessed by a CPU must be populated.
-#[derive(Debug)]
-#[must_use]
-pub struct NativeAccess<'a> {
-    rmp: &'a physical::RmpDomain,
-    mappings: RwLockReadGuard<'a, Vec<Mapping>>,
-    tracker: Option<&'a WriteTracker>,
-    code: RwLockReadGuard<'a, CodeObservations>,
-    pending_code_pages: &'a PendingPages,
-    vp_control: Option<&'a strudel::VpControl>,
-}
-
-impl NativeAccess<'_> {
-    pub(crate) fn binding_epoch(&self) -> &strudel::BindingEpoch {
-        &self.code.binding_epoch
-    }
-    /// Borrows Strudel's CPU RAM view for the lifetime of this lease.
-    pub fn ram(&self) -> impl PhysicalRam<Error = RangeError> + '_ {
-        // SAFETY: the read lease pins the populated coherent WB reservations
-        // used for VP execution. map_range validates ordering, aliasing and
-        // alignment. New watches and mapping changes require the write lease.
-        let inner = unsafe {
-            x86_system::ram_ranges::borrow_ram(
-                &self.mappings,
-                &self.code.domain,
-                &self.code.tokens,
-                |page| {
-                    if self.tracker.is_some()
-                        && self.pending_code_pages.insert(page)
-                        && let Some(control) = self.vp_control
-                    {
-                        control.request_attention();
-                    }
-                },
-            )
-        };
-        NativeRam {
-            inner,
-            rmp: self.rmp,
-        }
-    }
-}
-
-struct NativeRam<'a, R> {
-    inner: R,
-    rmp: &'a physical::RmpDomain,
-}
-
-impl<R: PhysicalRam> PhysicalRam for NativeRam<'_, R> {
-    type Error = R::Error;
-
-    fn rmp_domain(&self) -> Option<&physical::RmpDomain> {
-        Some(self.rmp)
-    }
-
-    fn direct_page(&self, page: u64) -> Option<physical::DirectPage<'_, Self>> {
-        let page = self.inner.direct_page(page)?;
-        // SAFETY: this wrapper only holds ram_ranges' CPU RAM view under the
-        // same mapping lease. Its direct pages support native atomics; retain
-        // its write-watch restriction instead of requalifying the mapping.
-        Some(unsafe { physical::DirectPage::new(page.as_ptr(), page.writable()) })
-    }
-
-    fn code_domain(&self) -> Option<&physical::CodeDomain> {
-        self.inner.code_domain()
-    }
-
-    fn code_token(&self, address: u64, length: u8) -> Option<&CodeToken> {
-        self.inner.code_token(address, length)
-    }
-
-    fn code_page_token(&self, base: u64) -> Option<&CodeToken> {
-        self.inner.code_page_token(base)
-    }
-
-    fn read_code_prefix(&self, address: u64, destination: &mut [u8]) -> Option<(CodeToken, usize)> {
-        self.inner.read_code_prefix(address, destination)
-    }
-
-    fn read<const N: usize>(&self, address: u64) -> Result<[u8; N], Self::Error> {
-        self.inner.read(address)
-    }
-
-    fn write<const N: usize>(&self, address: u64, value: [u8; N]) -> Result<(), Self::Error> {
-        self.inner.write(address, value)
-    }
-
-    fn read_bytes(
-        &self,
-        address: u64,
-        destination: &mut [u8],
-    ) -> Result<(), physical::CopyError<Self::Error>> {
-        self.inner.read_bytes(address, destination)
-    }
-
-    fn write_bytes(
-        &self,
-        address: u64,
-        source: &[u8],
-    ) -> Result<(), physical::CopyError<Self::Error>> {
-        self.inner.write_bytes(address, source)
-    }
-
-    fn write_bytes_observed(
-        &self,
-        address: u64,
-        source: &[u8],
-    ) -> Result<physical::WriteOutcome, physical::CopyError<Self::Error>> {
-        self.inner.write_bytes_observed(address, source)
-    }
-
-    fn atomic(
-        &self,
-        address: u64,
-        width: u8,
-        operation: AtomicOperation,
-    ) -> Result<AtomicResult, physical::CopyError<Self::Error>> {
-        self.inner.atomic(address, width, operation)
-    }
-
-    fn barrier(&self) {
-        self.inner.barrier();
-    }
-    fn atomic_unaligned(
-        &self,
-        address: u64,
-        width: u8,
-        operation: AtomicOperation,
-    ) -> Result<AtomicResult, physical::CopyError<Self::Error>> {
-        self.inner.atomic_unaligned(address, width, operation)
-    }
-}
-
 #[cfg(test)]
 mod watch_tests;
 
@@ -564,6 +283,7 @@ mod tests {
     use super::*;
     use sparse_mmap::SparseMapping;
     use std::ops::Deref;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Barrier};
     use std::thread;
     use test_with_tracing::test;
@@ -1212,7 +932,6 @@ mod tests {
             ram.read::<8>(4096),
             Err(RangeError::Unmapped(4096))
         ));
-        drop(ram);
         drop(access);
         memory.partition.unmap_range(8192, 4096).unwrap();
     }
@@ -1467,127 +1186,6 @@ mod tests {
     }
 
     #[test]
-    fn queueing_writer_blocks_new_readers_before_acquiring_the_write_lease() {
-        use std::sync::mpsc;
-        use std::task::{Context, Poll, Wake, Waker};
-        use std::time::Duration;
-
-        struct PauseAfterKick {
-            kicked: mpsc::Sender<()>,
-            resume: Mutex<mpsc::Receiver<()>>,
-        }
-
-        impl Wake for PauseAfterKick {
-            fn wake(self: Arc<Self>) {
-                self.kicked.send(()).unwrap();
-                self.resume
-                    .lock()
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap();
-            }
-        }
-
-        let watches = crate::write_watch::WriteWatch::default();
-        let control = strudel::VpControl::default();
-        let partition = PartitionMemory::for_vps(watches.tracker(), vec![control.clone()]);
-        let replacement_epoch = strudel::BindingEpoch::default();
-        let (kicked, kick_received) = mpsc::channel();
-        let (resume_kick, kick_resumed) = mpsc::channel();
-        let waker = Waker::from(Arc::new(PauseAfterKick {
-            kicked,
-            resume: Mutex::new(kick_resumed),
-        }));
-        assert_eq!(
-            control.poll_wake(&mut Context::from_waker(&waker)),
-            Poll::Pending
-        );
-        let (writer_ready, writer_acquired) = mpsc::channel();
-        let (release_writer, writer_released) = mpsc::channel();
-        let (reader_started, reader_running) = mpsc::channel();
-        let (reader_done, reader_acquired) = mpsc::channel();
-        thread::scope(|scope| {
-            let partition = &partition;
-            let replacement_epoch = &replacement_epoch;
-            let writer = scope.spawn(move || {
-                let _lease = partition.change_mappings();
-                partition.code.write().binding_epoch = replacement_epoch.clone();
-                writer_ready.send(()).unwrap();
-                writer_released
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap();
-            });
-            // The real writer has posted attention but has not queued on mappings.
-            kick_received.recv_timeout(Duration::from_secs(5)).unwrap();
-            let mappings_uncontended = partition.mappings.try_write().is_some();
-            let reader = scope.spawn(move || {
-                reader_started.send(()).unwrap();
-                let access = partition.access_for(Some(0));
-                reader_done
-                    .send(access.binding_epoch().same_generation(replacement_epoch))
-                    .unwrap();
-            });
-            reader_running.recv_timeout(Duration::from_secs(5)).unwrap();
-            let early = reader_acquired.recv_timeout(Duration::from_millis(100));
-            resume_kick.send(()).unwrap();
-            let acquired = writer_acquired.recv_timeout(Duration::from_secs(5));
-            release_writer.send(()).unwrap();
-            let bypassed = early.is_ok();
-            let observed_replacement = early.unwrap_or_else(|_| {
-                reader_acquired
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-            });
-            writer.join().unwrap();
-            reader.join().unwrap();
-            assert!(mappings_uncontended, "writer was already queued");
-            acquired.unwrap();
-            assert!(!bypassed, "reader bypassed the queueing writer's gate");
-            assert!(
-                observed_replacement,
-                "reader observed the old mapping epoch"
-            );
-        });
-    }
-
-    #[test]
-    fn mapping_writer_kicks_and_drains_every_vp_lease() {
-        use std::sync::mpsc;
-        use std::task::{Context, Poll, Waker};
-        use std::time::{Duration, Instant};
-
-        let watches = crate::write_watch::WriteWatch::default();
-        let controls = [strudel::VpControl::default(), strudel::VpControl::default()];
-        let partition = PartitionMemory::for_vps(watches.tracker(), controls.to_vec());
-        let first = partition.access_for(Some(0));
-        let second = partition.access_for(Some(1));
-        let (send, done) = mpsc::channel();
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                let _writer = partition.change_mappings();
-                send.send(()).unwrap();
-            });
-            let mut cx = Context::from_waker(Waker::noop());
-            let deadline = Instant::now() + Duration::from_secs(5);
-            for control in &controls {
-                while control.poll_wake(&mut cx) == Poll::Pending && Instant::now() < deadline {
-                    thread::yield_now();
-                }
-            }
-            let kicked = controls
-                .iter()
-                .all(|control| control.poll_wake(&mut cx).is_ready());
-            let admission_closed = partition.admission.try_lock().is_none();
-            drop(first);
-            let while_second_held = done.try_recv();
-            drop(second);
-            assert!(kicked);
-            assert!(admission_closed);
-            assert!(matches!(while_second_held, Err(mpsc::TryRecvError::Empty)));
-            done.recv_timeout(Duration::from_secs(5)).unwrap();
-        });
-    }
-
-    #[test]
     fn unmap_drains_active_leases_and_remap_observes_only_new_backing() {
         use std::sync::mpsc;
 
@@ -1615,15 +1213,11 @@ mod tests {
                 finished.send(()).unwrap();
             });
             starting.recv().unwrap();
-            // Deterministically establish the held shared lease excludes any
-            // mapping writer; completion cannot depend on a scheduling delay.
-            assert!(partition.mappings.try_write().is_none());
             assert!(matches!(
                 completion.try_recv(),
                 Err(mpsc::TryRecvError::Empty)
             ));
             assert_eq!(read(&ram, 0, 8), 11);
-            drop(ram);
             drop(access);
             completion.recv().unwrap();
         });

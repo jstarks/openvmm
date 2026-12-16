@@ -16,18 +16,18 @@
 
 use crate::write_watch::{Watched, WriteWatch};
 use guestmem::WriteTracker;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 use virt::PartitionMemoryMap;
-use x86_system::memory::physical::{self as physical, VpRegistration};
+use x86_system::memory::physical;
 #[cfg(test)]
 use x86_system::memory::physical::{
     AtomicBitUpdate, AtomicOperation, AtomicResult, AtomicUpdate, CodeToken, CopyErrorKind,
     PhysicalRam,
 };
 use x86_system::ram_ranges::{
-    self as ram_ranges, Access, CaptureError, PartitionLease, PartitionRam, RamRange as Mapping,
-    RangeError,
+    self as ram_ranges, Access, CaptureError, PartitionRam, RamRange as Mapping, RangeError,
 };
 
 /// Failure of the physical RAM interface, not an architectural guest exception.
@@ -115,23 +115,24 @@ impl Default for PartitionMemory {
 }
 
 impl PartitionMemory {
-    /// Creates an empty partition mapping table without write observation.
+    /// Creates an empty partition mapping table without write observation,
+    /// treating every guest physical address as RAM.
     pub fn new() -> Self {
         Self {
-            ram: PartitionRam::new(None, |_| true),
+            ram: PartitionRam::new(None, vec![0..u64::MAX]),
             tracker: None,
         }
     }
 
     /// Creates an empty table observing external writes through `watches`.
-    /// `direct` classifies the pages VPs may bind natively for the table's
-    /// lifetime.
+    /// `layout` lists the guest physical RAM ranges for the table's lifetime;
+    /// every other address is MMIO.
     pub(crate) fn with_write_watch(
         watches: &WriteWatch,
-        direct: impl Fn(u64) -> bool + Send + Sync + 'static,
+        layout: impl Into<Box<[Range<u64>]>>,
     ) -> Self {
         Self {
-            ram: PartitionRam::new(Some(Arc::new(watches.clone())), direct),
+            ram: PartitionRam::new(Some(Arc::new(watches.clone())), layout),
             tracker: Some(watches.tracker()),
         }
     }
@@ -140,22 +141,14 @@ impl PartitionMemory {
         self.ram.rmp_domain()
     }
 
-    /// Registers a VP; `control` is kicked when the partition needs it to
-    /// leave execution.
-    pub(crate) fn register(&self, control: strudel::VpControl) -> VpRegistration {
-        self.ram.register(control)
-    }
-
-    /// Prepares missed code pages and enters `vp` into execution.
-    ///
-    /// Drop the lease before awaiting, changing mappings or calling `access`.
-    pub(crate) fn enter<'a>(&'a self, vp: &'a VpRegistration) -> PartitionLease<'a> {
-        self.ram.enter(vp)
+    /// The partition that VPs run on.
+    pub fn partition(&self) -> &PartitionRam {
+        &self.ram
     }
 
     /// Prepares the code pages missed by earlier leases.
     #[cfg(any(test, feature = "perf"))]
-    pub(crate) fn prepare_code_pages(&self) -> ram_ranges::Preparation {
+    pub(crate) fn prepare_code_pages(&self) -> physical::Preparation {
         self.ram.prepare()
     }
 
@@ -293,6 +286,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Barrier};
     use std::thread;
+    use strudel::Partition;
     use test_with_tracing::test;
 
     struct TestMemory {
@@ -1200,8 +1194,9 @@ mod tests {
 
         let memory = fixture();
         let control = strudel::VpControl::default();
-        let vp = memory.partition.register(control.clone());
-        let lease = memory.partition.enter(&vp);
+        let partition = memory.partition.partition();
+        let vp = partition.vp_set().register(control.clone());
+        let lease = partition.enter(&vp);
         let (finished, completion) = mpsc::channel();
         thread::scope(|scope| {
             let partition = &memory.partition;
@@ -1219,11 +1214,11 @@ mod tests {
                 completion.try_recv(),
                 Err(mpsc::TryRecvError::Empty)
             ));
-            assert_eq!(read(&lease.ram(), 0, 8), 0);
+            assert_eq!(read(lease.ram(), 0, 8), 0);
             drop(lease);
             completion.recv_timeout(Duration::from_secs(5)).unwrap();
         });
-        let lease = memory.partition.enter(&vp);
+        let lease = partition.enter(&vp);
         assert!(matches!(
             lease.ram().read::<8>(0),
             Err(RangeError::Unmapped(0))

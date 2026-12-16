@@ -7,7 +7,7 @@ use sparse_mmap::SparseMapping;
 use std::sync::mpsc;
 use std::thread;
 use test_with_tracing::test;
-use x86_system::ram_ranges::Preparation;
+use x86_system::memory::physical::Preparation;
 
 struct Memory {
     partition: PartitionMemory,
@@ -17,7 +17,7 @@ struct Memory {
 
 fn fixture(committed: bool) -> Memory {
     let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_watch(&watches, |_| true);
+    let partition = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
     let backing = SparseMapping::new(8192).unwrap();
     if committed {
         backing.alloc(0, 8192).unwrap();
@@ -69,7 +69,7 @@ fn normal_leases_share_a_domain_even_when_watches_are_added_or_renewed() {
 #[test]
 fn partitions_sharing_a_tracker_have_distinct_code_domains() {
     let memory = fixture(true);
-    let other = PartitionMemory::with_write_watch(&memory.watches, |_| true);
+    let other = PartitionMemory::with_write_watch(&memory.watches, vec![0..u64::MAX]);
     assert!(!domain(&memory.partition).same_domain(&domain(&other)));
 }
 
@@ -170,7 +170,7 @@ fn queries_qualify_the_exact_physical_span_without_normalizing_aliases() {
 #[test]
 fn discontiguous_host_spans_and_unrepresentable_page_ends_stay_fresh() {
     let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_watch(&watches, |_| true);
+    let partition = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
     let backing = SparseMapping::new(8192).unwrap();
     // SAFETY: all mappings are removed before the reserved backing is dropped.
     unsafe {

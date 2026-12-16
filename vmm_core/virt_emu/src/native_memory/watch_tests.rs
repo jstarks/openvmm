@@ -16,7 +16,7 @@ fn fixture(start: u64, size: usize, committed: usize) -> Memory {
     let backing = SparseMapping::new(size).unwrap();
     backing.alloc(0, committed).unwrap();
     let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_watch(&watches, |_| true);
+    let partition = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
     // SAFETY: the owned reservation outlives all leases and mappings.
     unsafe { partition.map_range(backing.as_ptr().cast(), size, start, true, true) }.unwrap();
     Memory {

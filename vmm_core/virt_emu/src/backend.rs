@@ -17,7 +17,6 @@ use crate::native_memory::{PartitionMemory, RamError};
 use crate::write_watch::{Watched, WriteWatch};
 use crate::{state_from_registers, update_registers};
 use hvdef::Vtl;
-use memory_range::MemoryRange;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -299,8 +298,6 @@ enum CpuLifecycle {
 
 struct VpState {
     index: VpIndex,
-    /// Membership in the partition RAM's VP set.
-    ram_vp: x86_system::memory::physical::VpRegistration,
     timer: Arc<TimerWake>,
     clock_source: VmTimeSource,
     backend: strudel::Backend,
@@ -321,7 +318,6 @@ struct VpState {
     cpu: CpuLifecycle,
     started: bool,
     progress: Option<CompletedBatchProgress>,
-    code_preparation: CodePreparationDiagnostics,
     checkpoint: Option<u64>,
     checkpoint_guest: bool,
     svm_exit_checkpoint: Option<(u64, u8)>,
@@ -335,7 +331,6 @@ struct VpState {
 pub struct EmuProcessorBinder {
     state: VpState,
     ram: Arc<PartitionMemory>,
-    ram_ranges: Arc<[MemoryRange]>,
     caps: Arc<PartitionCapabilities>,
     control: Arc<Control>,
     clock: VmTimeAccess,
@@ -345,7 +340,6 @@ pub struct EmuProcessorBinder {
 pub struct EmuProcessor<'a> {
     state: &'a mut VpState,
     ram: Arc<PartitionMemory>,
-    ram_ranges: Arc<[MemoryRange]>,
     caps: Arc<PartitionCapabilities>,
     control: Arc<Control>,
     clock: &'a mut VmTimeAccess,
@@ -447,7 +441,16 @@ impl EmuProcessor<'_> {
 
     /// Reports cold registration separately from guest execution progress.
     pub fn code_preparation_diagnostics(&self) -> CodePreparationDiagnostics {
-        self.state.code_preparation
+        match &self.state.cpu {
+            CpuLifecycle::Ready(core) => {
+                let preparation = core.code_preparation();
+                CodePreparationDiagnostics {
+                    prepared: preparation.prepared as u64,
+                    unavailable: preparation.unavailable as u64,
+                }
+            }
+            CpuLifecycle::Importing(_) => CodePreparationDiagnostics::default(),
+        }
     }
 
     #[cfg(test)]
@@ -785,11 +788,13 @@ impl ProtoPartition for EmuProtoPartition {
             }
         }
         let control = Arc::new(Control::new(self.architectural_apic, &self.apic_ids));
-        let ranges: Arc<[MemoryRange]> = ram_ranges.into();
-        let ram = Arc::new(PartitionMemory::with_write_watch(&self.writes, {
-            let ranges = ranges.clone();
-            move |base| is_ram_page(&ranges, base)
-        }));
+        let ram = Arc::new(PartitionMemory::with_write_watch(
+            &self.writes,
+            ram_ranges
+                .iter()
+                .map(|range| range.start()..range.end())
+                .collect::<Vec<_>>(),
+        ));
         let partition = EmuPartition {
             caps: self.caps.clone(),
             control: control.clone(),
@@ -819,7 +824,6 @@ impl ProtoPartition for EmuProtoPartition {
                         fired: false.into(),
                         remote: control.vps[index].remote.clone(),
                     }),
-                    ram_vp: ram.register(control.vps[index].remote.clone()),
                     backend: self.backend,
                     chaining: self.chaining,
                     #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
@@ -841,7 +845,6 @@ impl ProtoPartition for EmuProtoPartition {
                     })),
                     started: false,
                     progress: Some(CompletedBatchProgress::default()),
-                    code_preparation: CodePreparationDiagnostics::default(),
                     #[cfg(feature = "perf")]
                     profile: None,
                     checkpoint: None,
@@ -851,7 +854,6 @@ impl ProtoPartition for EmuProtoPartition {
                     fault: None,
                 },
                 ram: ram.clone(),
-                ram_ranges: ranges.clone(),
                 caps: self.caps.clone(),
                 control: control.clone(),
             })
@@ -1046,7 +1048,6 @@ impl BindProcessor for EmuProcessorBinder {
             clock: &mut self.clock,
             state: &mut self.state,
             ram: self.ram.clone(),
-            ram_ranges: self.ram_ranges.clone(),
             caps: self.caps.clone(),
             control: self.control.clone(),
         })
@@ -1093,7 +1094,7 @@ impl inspect::InspectMut for EmuProcessor<'_> {
                 )
                 .field(
                     "code_preparation",
-                    inspect::AsDebug(self.state.code_preparation),
+                    inspect::AsDebug(self.code_preparation_diagnostics()),
                 )
                 .field(
                     "apic_diagnostics",
@@ -1204,32 +1205,21 @@ impl EmuProcessor<'_> {
             } else {
                 core.set_entry_stop(checkpoint);
             }
-            let (result, preparation) = {
-                let lease = self.ram.enter(&self.state.ram_vp);
-                let ram = lease.ram();
-                let is_mmio = |address: u64, width: u8| {
-                    (0..u64::from(width)).all(|offset| {
-                        !self.ram_ranges.iter().any(|range| {
-                            address + offset >= range.start() && address + offset < range.end()
-                        })
-                    })
-                };
-                let is_ram_page = lease.direct_pages();
+            let result = {
+                let partition = self.ram.partition();
                 let counted =
                     |batch: strudel::Batch| (batch.stop, Some((batch.retired, batch.delivered)));
-                let result = if !COUNTED {
-                    core.run_fast_uncounted_with_binding_lease(&lease.binding_lease(), is_mmio)
-                        .map(|stop| (stop, None))
+                if !COUNTED {
+                    core.run_fast_uncounted(partition).map(|stop| (stop, None))
                 } else {
                     #[cfg(test)]
                     if self.state.observed {
                         core.run(
-                            &ram,
+                            partition,
                             strudel::RunBudget {
                                 memory_effects: 64,
                                 steps: 64,
                             },
-                            is_mmio,
                             |boundary| {
                                 !self.state.boundary_in_batch
                                     || boundary.last_lapic_delivery().is_some()
@@ -1240,14 +1230,11 @@ impl EmuProcessor<'_> {
                         )
                         .map(counted)
                     } else {
-                        core.run_fast_with_ram_pages(&ram, is_mmio, is_ram_page)
-                            .map(counted)
+                        core.run_fast(partition).map(counted)
                     }
                     #[cfg(not(test))]
-                    core.run_fast_with_ram_pages(&ram, is_mmio, is_ram_page)
-                        .map(counted)
-                };
-                (result, lease.preparation())
+                    core.run_fast(partition).map(counted)
+                }
             };
             let (batch_stop, counts) = match result {
                 Ok(batch) => batch,
@@ -1281,26 +1268,6 @@ impl EmuProcessor<'_> {
                     delivered,
                 };
             }
-            let Some(prepared) = self
-                .state
-                .code_preparation
-                .prepared
-                .checked_add(preparation.prepared as u64)
-            else {
-                return Err(dev.fatal_error(Box::new(Error::ProgressExhausted)));
-            };
-            let Some(unavailable) = self
-                .state
-                .code_preparation
-                .unavailable
-                .checked_add(preparation.unavailable as u64)
-            else {
-                return Err(dev.fatal_error(Box::new(Error::ProgressExhausted)));
-            };
-            self.state.code_preparation = CodePreparationDiagnostics {
-                prepared,
-                unavailable,
-            };
             #[cfg(feature = "perf")]
             if COUNTED
                 && let (Some(profile), Some(progress)) =
@@ -1576,15 +1543,6 @@ impl EmuStateAccess<'_> {
         }
         Ok(())
     }
-}
-
-/// Whether the whole page at `base` is partition RAM rather than MMIO.
-fn is_ram_page(ranges: &[MemoryRange], base: u64) -> bool {
-    base.checked_add(4096).is_some_and(|end| {
-        ranges
-            .iter()
-            .any(|range| range.start() <= base && end <= range.end())
-    })
 }
 
 fn segment_state(segment: SegmentRegister) -> SegmentState {

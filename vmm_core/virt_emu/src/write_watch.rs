@@ -143,7 +143,7 @@ mod tests {
     use x86_system::mmu::translate::{Progress, Request, Translator};
 
     fn tracked(watches: &WriteWatch) -> PartitionMemory {
-        PartitionMemory::with_write_watch(watches, |_| true)
+        PartitionMemory::with_write_watch(watches, vec![0..u64::MAX])
     }
 
     fn watch(watches: &WriteWatch, range: Range<u64>) -> Arc<PageWatch> {

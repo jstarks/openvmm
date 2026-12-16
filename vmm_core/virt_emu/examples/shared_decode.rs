@@ -35,8 +35,7 @@ mod native {
         unsafe {
             mappings.map_range(backing.as_ptr().cast(), 0x80000, 0, true, true)?;
         }
-        let access = mappings.access();
-        let ram = access.ram();
+        let partition = mappings.partition();
         for trial in 0..3 {
             for (address, value) in [(0x1000, 0x2007u64), (0x2000, 0x3007), (0x3000, 0x4007)] {
                 memory.write_plain(address, &value)?;
@@ -89,12 +88,11 @@ mod native {
             let start = Instant::now();
             while retired < target {
                 let batch = cpu.run(
-                    &ram,
+                    partition,
                     RunBudget {
                         memory_effects: 64,
                         steps: target - retired,
                     },
-                    |_, _| false,
                     |_| false,
                 )?;
                 retired += batch.retired;

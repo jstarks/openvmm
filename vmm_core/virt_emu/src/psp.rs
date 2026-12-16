@@ -227,7 +227,6 @@ impl PspResolver {
 mod tests {
     use super::*;
     use vm_resource::ResolveResource;
-    use x86_system::memory::physical::PhysicalRam;
 
     #[test]
     fn bootstrap_profiles_cover_ram_without_overrunning_the_rmp() {
@@ -252,15 +251,11 @@ mod tests {
         )
         .unwrap();
         let firmware = PhysicalMemory(GuestMemory::empty(), domain);
-        let lease = partition.access();
-        let ram = lease.ram();
+        let cpu = partition.partition();
         let mutation = firmware.rmp_domain().begin_mutation().unwrap();
-        assert!(ram.rmp_domain().unwrap().begin_mutation().is_none());
+        assert!(cpu.rmp_domain().begin_mutation().is_none());
         drop(mutation);
-        assert!(ram.rmp_domain().unwrap().begin_mutation().is_some());
-        let next_lease = partition.access();
-        let next_ram = next_lease.ram();
-        let mutation = next_ram.rmp_domain().unwrap().begin_mutation().unwrap();
+        let mutation = cpu.rmp_domain().begin_mutation().unwrap();
         assert!(firmware.rmp_domain().begin_mutation().is_none());
         let layout = RmpLayout::new(0x12000, 0x17fff, 0).unwrap();
         let provider =

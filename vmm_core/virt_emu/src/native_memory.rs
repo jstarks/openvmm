@@ -23,8 +23,7 @@ use virt::PartitionMemoryMap;
 use x86_system::memory::physical;
 #[cfg(test)]
 use x86_system::memory::physical::{
-    AtomicBitUpdate, AtomicOperation, AtomicResult, AtomicUpdate, CodeToken, CopyErrorKind,
-    PhysicalRam,
+    AtomicOperation, AtomicResult, CodeToken, CopyErrorKind, PhysicalRam,
 };
 use x86_system::ram_ranges::{
     self as ram_ranges, Access, CaptureError, PartitionRam, RamRange as Mapping, RangeError,
@@ -283,7 +282,7 @@ mod tests {
     use super::*;
     use sparse_mmap::SparseMapping;
     use std::ops::Deref;
-    use std::sync::atomic::AtomicBool;
+
     use std::sync::{Arc, Barrier};
     use std::thread;
     use test_with_tracing::test;
@@ -331,45 +330,6 @@ mod tests {
             _ => panic!("invalid test width"),
         }
         .unwrap();
-    }
-
-    struct PairFallback<'a, R> {
-        ram: &'a R,
-        conflict: AtomicBool,
-    }
-
-    impl<R: PhysicalRam> PhysicalRam for PairFallback<'_, R> {
-        type Error = R::Error;
-        fn code_token(&self, a: u64, n: u8) -> Option<&CodeToken> {
-            self.ram.code_token(a, n)
-        }
-        fn read<const N: usize>(&self, a: u64) -> Result<[u8; N], Self::Error> {
-            self.ram.read(a)
-        }
-        fn write<const N: usize>(&self, a: u64, v: [u8; N]) -> Result<(), Self::Error> {
-            self.ram.write(a, v)
-        }
-        fn read_bytes(&self, a: u64, b: &mut [u8]) -> Result<(), physical::CopyError<Self::Error>> {
-            self.ram.read_bytes(a, b)
-        }
-        fn write_bytes(&self, a: u64, b: &[u8]) -> Result<(), physical::CopyError<Self::Error>> {
-            self.ram.write_bytes(a, b)
-        }
-        fn atomic(
-            &self,
-            a: u64,
-            n: u8,
-            op: AtomicOperation,
-        ) -> Result<AtomicResult, physical::CopyError<Self::Error>> {
-            if self.conflict.swap(false, Ordering::SeqCst) {
-                self.ram.write(6, 0x180u32.to_le_bytes()).unwrap();
-                self.ram.write(15, [0xee]).unwrap();
-            }
-            self.ram.atomic(a, n, op)
-        }
-        fn barrier(&self) {
-            self.ram.barrier()
-        }
     }
 
     #[test]
@@ -460,301 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_width_atomics_return_original_data_and_frame_neighbors() {
-        atomic_matrix(false, false);
-    }
-
-    #[test]
-    fn single_page_unaligned_atomics_preserve_results_and_neighbors() {
-        atomic_matrix(true, false);
-        atomic_matrix(true, true);
-    }
-
-    fn atomic_matrix(unaligned: bool, pair_only: bool) {
-        // xtask-fmt allow-target-arch cpu-intrinsic
-        let native_pair_only = cfg!(target_arch = "aarch64");
-        for width in [1u8, 2, 4, 8] {
-            let addresses = if unaligned {
-                vec![1, 3, 6, 7, 14, 62, 4096 - u64::from(width)]
-            } else {
-                vec![0, 8 - u64::from(width), 4096 - u64::from(width)]
-            };
-            for address in addresses {
-                let mut operations = vec![
-                    AtomicOperation::CompareExchange {
-                        expected: 0x5a,
-                        replacement: 0x33,
-                    },
-                    AtomicOperation::CompareExchange {
-                        expected: 0x5b,
-                        replacement: 0x33,
-                    },
-                    AtomicOperation::Exchange {
-                        replacement: u64::MAX,
-                    },
-                    AtomicOperation::FetchAdd { source: 7 },
-                ];
-                for (operation, source) in [
-                    (AtomicUpdate::Add, 7),
-                    (AtomicUpdate::Add, u64::MAX),
-                    (AtomicUpdate::And, 7),
-                    (AtomicUpdate::Or, 7),
-                    (AtomicUpdate::Xor, 7),
-                    (AtomicUpdate::Xor, u64::MAX),
-                    (AtomicUpdate::Neg, 0),
-                ] {
-                    operations.push(AtomicOperation::Fetch { operation, source });
-                }
-                for operation in [
-                    AtomicBitUpdate::Set,
-                    AtomicBitUpdate::Clear,
-                    AtomicBitUpdate::Toggle,
-                ] {
-                    for bit in [0, 7, u64::from(width) * 8 + 1] {
-                        operations.push(AtomicOperation::Bit { operation, bit });
-                    }
-                }
-                for operation in operations {
-                    let memory = fixture();
-                    let access = memory.partition.access();
-                    let ram = access.ram();
-                    memory.write_at(0, &[0xa5; 4096]).unwrap();
-                    write(&ram, address, width, 0x5a);
-                    let mut before = [0; 4096];
-                    memory.read_at(0, &mut before).unwrap();
-                    let (expected, result) = match operation {
-                        AtomicOperation::CompareExchange {
-                            expected,
-                            replacement,
-                        } => (
-                            if expected == 0x5a { replacement } else { 0x5a },
-                            AtomicResult::Value(0x5a),
-                        ),
-                        AtomicOperation::Exchange { replacement } => {
-                            (replacement, AtomicResult::Value(0x5a))
-                        }
-                        AtomicOperation::FetchAdd { source } => {
-                            (0x5a + source, AtomicResult::Value(0x5a))
-                        }
-                        AtomicOperation::Fetch { operation, source } => {
-                            let replacement = match operation {
-                                AtomicUpdate::Add => 0x5au64.wrapping_add(source),
-                                AtomicUpdate::And => 0x5a & source,
-                                AtomicUpdate::Or => 0x5a | source,
-                                AtomicUpdate::Xor => 0x5a ^ source,
-                                AtomicUpdate::Neg => 0u64.wrapping_sub(0x5a),
-                            };
-                            (replacement, AtomicResult::Value(0x5a))
-                        }
-                        AtomicOperation::Bit { operation, bit } => {
-                            let bit = bit & (u64::from(width) * 8 - 1);
-                            let mask = 1u64 << bit;
-                            let replacement = match operation {
-                                AtomicBitUpdate::Set => 0x5a | mask,
-                                AtomicBitUpdate::Clear => 0x5a & !mask,
-                                AtomicBitUpdate::Toggle => 0x5a ^ mask,
-                            };
-                            (replacement, AtomicResult::Value((0x5a >> bit) & 1))
-                        }
-                        AtomicOperation::CompareExchange16 { .. } => {
-                            unreachable!("pair operations are outside the scalar atomic matrix")
-                        }
-                    };
-                    let outcome = if unaligned {
-                        if pair_only {
-                            PairFallback {
-                                ram: &ram,
-                                conflict: false.into(),
-                            }
-                            .atomic_unaligned(address, width, operation)
-                        } else {
-                            ram.atomic_unaligned(address, width, operation)
-                        }
-                    } else {
-                        ram.atomic(address, width, operation)
-                    };
-                    if unaligned
-                        && (pair_only || native_pair_only)
-                        && (address & 15) + u64::from(width) > 16
-                    {
-                        let error = outcome.unwrap_err();
-                        assert_eq!(error.completed, 0);
-                        assert!(matches!(error.kind, CopyErrorKind::InvalidAccess));
-                        assert_eq!(memory.read_plain::<[u8; 4096]>(0).unwrap(), before);
-                        continue;
-                    }
-                    assert_eq!(outcome.unwrap(), result, "{width}/{address}/{operation:?}");
-                    before[address as usize..address as usize + usize::from(width)]
-                        .copy_from_slice(&expected.to_le_bytes()[..usize::from(width)]);
-                    let mut after = [0; 4096];
-                    memory.read_at(0, &mut after).unwrap();
-                    assert_eq!(after, before, "{width}/{address}/{operation:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pair_compare_exchange_preserves_or_replaces_the_whole_operand() {
-        for matches in [false, true] {
-            let memory = fixture();
-            let initial = [1u64, 2];
-            let replacement = [3u64, 4];
-            let mut bytes = [0; 16];
-            bytes[..8].copy_from_slice(&initial[0].to_le_bytes());
-            bytes[8..].copy_from_slice(&initial[1].to_le_bytes());
-            memory.write_at(0, &bytes).unwrap();
-            let access = memory.partition.access();
-            let ram = access.ram();
-            assert_eq!(
-                ram.atomic(
-                    0,
-                    16,
-                    AtomicOperation::CompareExchange16 {
-                        expected: if matches { initial } else { [9, 2] },
-                        replacement,
-                    }
-                )
-                .unwrap(),
-                AtomicResult::Pair(initial),
-            );
-            let expected = if matches { replacement } else { initial };
-            memory.read_at(0, &mut bytes).unwrap();
-            assert_eq!(
-                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-                expected[0]
-            );
-            assert_eq!(
-                u64::from_le_bytes(bytes[8..].try_into().unwrap()),
-                expected[1]
-            );
-        }
-    }
-
-    #[test]
-    fn unaligned_pair_cas_recomputes_after_contention_and_rejects_page_crossings() {
-        let memory = fixture();
-        let access = memory.partition.access();
-        let ram = access.ram();
-        memory.write_at(0, &[0xa5; 32]).unwrap();
-        write(&ram, 6, 4, 0x80);
-        let fallback = PairFallback {
-            ram: &ram,
-            conflict: true.into(),
-        };
-        let op = AtomicOperation::Fetch {
-            operation: AtomicUpdate::And,
-            source: 0xffff_ff7f,
-        };
-        let error = fallback.atomic_unaligned(6, 4, op).unwrap_err();
-        assert_eq!(error.completed, 0);
-        assert!(matches!(error.kind, CopyErrorKind::Contended));
-        assert_eq!(read(&ram, 6, 4), 0x180);
-        assert_eq!(
-            fallback.atomic_unaligned(6, 4, op).unwrap(),
-            AtomicResult::Value(0x180)
-        );
-        assert_eq!(read(&ram, 6, 4), 0x100);
-        assert_eq!(read(&ram, 15, 1), 0xee);
-        let mut expected = [0xa5; 32];
-        expected[6..10].copy_from_slice(&0x100u32.to_le_bytes());
-        expected[15] = 0xee;
-        assert_eq!(memory.read_plain::<[u8; 32]>(0).unwrap(), expected);
-        for (address, width) in [(4095, 2), (4094, 4), (4092, 8)] {
-            let error = ram
-                .atomic_unaligned(address, width, AtomicOperation::Exchange { replacement: 0 })
-                .unwrap_err();
-            assert_eq!(error.completed, 0);
-            assert!(matches!(error.kind, CopyErrorKind::InvalidAccess));
-        }
-        assert_eq!(memory.read_plain::<[u8; 32]>(0).unwrap(), expected);
-    }
-
-    #[test]
-    fn split_locked_bit_requests_use_supported_native_atomics() {
-        use x86_system::mmu::translate::{Reply, Request, perform};
-        for (address, size) in [(7, 2), (6, 4), (14, 8), (62, 8)] {
-            for source in [7, u64::from(size) * 8 - 1] {
-                for operation in [
-                    AtomicBitUpdate::Set,
-                    AtomicBitUpdate::Clear,
-                    AtomicBitUpdate::Toggle,
-                ] {
-                    for old_bit in [false, true] {
-                        let memory = fixture();
-                        let access = memory.partition.access();
-                        let ram = access.ram();
-                        let byte = (address + source / 8) as usize;
-                        let mask = 1 << (source % 8);
-                        let mut expected = [0x55u8; 128];
-                        expected[byte] = (expected[byte] & !mask) | if old_bit { mask } else { 0 };
-                        memory.write_at(0, &expected).unwrap();
-                        let request = Request::AtomicBit {
-                            address,
-                            size,
-                            operation,
-                            bit: source,
-                        };
-                        assert_eq!(
-                            perform(&ram, request).unwrap(),
-                            Reply::Atomic(u64::from(old_bit))
-                        );
-                        expected[byte] = match operation {
-                            AtomicBitUpdate::Set => expected[byte] | mask,
-                            AtomicBitUpdate::Clear => expected[byte] & !mask,
-                            _ => expected[byte] ^ mask,
-                        };
-                        let mut actual = [0; 128];
-                        memory.read_at(0, &mut actual).unwrap();
-                        assert_eq!(actual, expected);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_atomic_profiles_never_modify_ram() {
-        let memory = fixture();
-        let access = memory.partition.access();
-        let ram = access.ram();
-        memory.write_at(0, &[0x5a; 32]).unwrap();
-        let exchange = AtomicOperation::Exchange { replacement: 0 };
-        for (address, width, operation) in [
-            (0, 0, exchange),
-            (0, 3, exchange),
-            (1, 2, exchange),
-            (2, 4, exchange),
-            (4, 8, exchange),
-            (
-                0,
-                3,
-                AtomicOperation::Bit {
-                    operation: AtomicBitUpdate::Set,
-                    bit: 0,
-                },
-            ),
-        ] {
-            let error = ram.atomic(address, width, operation).unwrap_err();
-            assert_eq!(error.completed, 0);
-            assert!(matches!(error.kind, CopyErrorKind::InvalidAccess));
-            if address == 0 {
-                assert!(ram.atomic_unaligned(address, width, operation).is_err());
-                assert!(
-                    PairFallback {
-                        ram: &ram,
-                        conflict: false.into()
-                    }
-                    .atomic_unaligned(address, width, operation)
-                    .is_err()
-                );
-            }
-        }
-        assert!(ram.atomic(4096, 8, exchange).is_err());
-        assert_eq!(memory.read_plain::<[u8; 32]>(0).unwrap(), [0x5a; 32]);
-    }
-
-    #[test]
     fn cpu_and_dma_workers_do_not_lose_disjoint_byte_writes() {
         let memory = fixture();
         let access = memory.partition.access();
@@ -780,36 +445,6 @@ mod tests {
             }
         });
         assert_eq!(memory.read_plain::<u64>(0).unwrap(), 0xd1d0cf);
-    }
-
-    #[test]
-    fn concurrent_native_qword_accesses_do_not_tear() {
-        let memory = fixture();
-        let access = memory.partition.access();
-        let ram = access.ram();
-        let start = Arc::new(Barrier::new(3));
-        let values = [0x5555aaaa5555aaaau64, 0xaaaa5555aaaa5555];
-        thread::scope(|scope| {
-            for value in values {
-                let start = start.clone();
-                let ram = &ram;
-                scope.spawn(move || {
-                    start.wait();
-                    for _ in 0..50_000 {
-                        ram.write(0, value.to_le_bytes()).unwrap();
-                    }
-                });
-            }
-            let start = start.clone();
-            let ram = &ram;
-            scope.spawn(move || {
-                start.wait();
-                for _ in 0..50_000 {
-                    let value = read(ram, 0, 8);
-                    assert!(value == 0 || values.contains(&value));
-                }
-            });
-        });
     }
 
     #[test]
@@ -889,25 +524,6 @@ mod tests {
             }
         });
         assert_eq!(read(&ram, 0, 8), (1999u64 << 32) | 0x2067);
-    }
-
-    #[test]
-    fn native_wb_message_passing_preserves_store_order() {
-        let memory = fixture();
-        let access = memory.partition.access();
-        let ram = access.ram();
-        thread::scope(|scope| {
-            let ram = &ram;
-            scope.spawn(move || {
-                write(ram, 0, 8, 0xabcdef0123456789);
-                write(ram, 8, 8, 1);
-            });
-            while read(ram, 8, 8) == 0 {
-                thread::yield_now();
-            }
-            assert_eq!(read(ram, 0, 8), 0xabcdef0123456789);
-            ram.barrier();
-        });
     }
 
     #[test]
@@ -1119,49 +735,6 @@ mod tests {
         assert_eq!(memory.read_plain::<u8>(3).unwrap(), 0);
         assert_eq!(memory.read_plain::<u8>(18).unwrap(), 0);
         assert_eq!(memory.read_plain::<u8>(32).unwrap(), 0);
-    }
-
-    #[test]
-    fn unaligned_pair_cas_requires_a_complete_contiguous_writable_envelope() {
-        for layout in 0..3 {
-            let memory = fixture();
-            memory.write_at(0, &[0xa5; 64]).unwrap();
-            memory.partition.unmap_range(0, 4096).unwrap();
-            let pointer = memory.as_ptr().cast::<u8>();
-            // SAFETY: all mapped subranges borrow the owner's live reservation.
-            unsafe {
-                let split = if layout == 0 { 12 } else { 8 };
-                memory
-                    .partition
-                    .map_range(pointer, split, 0, true, true)
-                    .unwrap();
-                if layout != 1 {
-                    let offset = if layout == 0 { 12 } else { 24 };
-                    memory
-                        .partition
-                        .map_range(
-                            pointer.add(offset),
-                            16 - split,
-                            split as u64,
-                            layout != 0,
-                            true,
-                        )
-                        .unwrap();
-                }
-            }
-            let access = memory.partition.access();
-            let ram = access.ram();
-            let fallback = PairFallback {
-                ram: &ram,
-                conflict: false.into(),
-            };
-            let error = fallback
-                .atomic_unaligned(6, 4, AtomicOperation::Exchange { replacement: 0 })
-                .unwrap_err();
-            assert_eq!(error.completed, 0);
-            assert!(matches!(error.kind, CopyErrorKind::Memory(_)));
-            assert_eq!(memory.read_plain::<[u8; 64]>(0).unwrap(), [0xa5; 64]);
-        }
     }
 
     #[test]

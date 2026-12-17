@@ -9,8 +9,11 @@
 ))]
 
 use anyhow::Context as _;
-use hypervisor_resources::{HypervisorKind, HypervisorProbe, StrudelHandle};
-use vm_resource::{IntoResource, Resource};
+use hypervisor_resources::HypervisorKind;
+use hypervisor_resources::HypervisorProbe;
+use hypervisor_resources::StrudelHandle;
+use vm_resource::IntoResource;
+use vm_resource::Resource;
 
 /// User-selected software execution, never a fallback for missing hardware.
 pub struct StrudelProbe;

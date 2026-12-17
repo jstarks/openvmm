@@ -8,28 +8,44 @@
     any(guest_is_native, windows, target_os = "linux")
 ))]
 
-use guestmem::{
-    AlignedHeapMemory, BitmapInfo, GuestMemory, GuestMemoryAccess, PageFaultAction, PageFaultError,
-};
+use guestmem::AlignedHeapMemory;
+use guestmem::BitmapInfo;
+use guestmem::GuestMemory;
+use guestmem::GuestMemoryAccess;
+use guestmem::PageFaultAction;
+use guestmem::PageFaultError;
 use hvdef::Vtl;
 use memory_range::MemoryRange;
-use pal_async::{DefaultDriver, async_test};
+use pal_async::DefaultDriver;
+use pal_async::async_test;
 use parking_lot::Mutex;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use virt::BindProcessor;
+use virt::PartitionConfig;
+use virt::PartitionMemoryMap;
+use virt::Processor;
+use virt::ProtoPartition;
+use virt::ProtoPartitionConfig;
+use virt::ProtoPartitionIsolation;
+use virt::StopVpSource;
+use virt::VpHaltReason;
+use virt::VpIndex;
 use virt::io::CpuIo;
 use virt::vp::AccessVpState;
-use virt::{
-    BindProcessor, PartitionConfig, PartitionMemoryMap, Processor, ProtoPartition,
-    ProtoPartitionConfig, ProtoPartitionIsolation, StopVpSource, VpHaltReason, VpIndex,
-};
-use virt_emu::backend::{EmuHypervisor, EmuPartition, long_mode_registers};
+use virt_emu::backend::EmuHypervisor;
+use virt_emu::backend::EmuPartition;
+use virt_emu::backend::long_mode_registers;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::TopologyBuilder;
 use vm_topology::processor::x86::X2ApicState;
-use vmcore::vmtime::{VmTime, VmTimeKeeper};
-use x86_system::{Config, State, Tables};
+use vmcore::vmtime::VmTime;
+use vmcore::vmtime::VmTimeKeeper;
+use x86_system::Config;
+use x86_system::State;
+use x86_system::Tables;
 
 const SIZE: usize = 0x10000;
 const CODE: u64 = 0x6000;

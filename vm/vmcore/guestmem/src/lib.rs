@@ -2,6 +2,10 @@
 // Licensed under the MIT License.
 
 //! Interfaces to read and write guest memory.
+//!
+//! The optional `write-observation` feature enables registered-page write
+//! notifications independently of the `bitmap` permission-checking feature.
+//! It is disabled by default.
 
 // UNSAFETY: This crate's whole purpose is manual memory mapping and management.
 #![expect(unsafe_code)]
@@ -9,10 +13,16 @@
 
 pub mod cached;
 pub mod ranges;
+#[cfg(feature = "write-observation")]
 mod write_tracker;
 
+#[cfg(feature = "write-observation")]
 pub use write_tracker::WriteObserver;
+#[cfg(feature = "write-observation")]
+pub use write_tracker::WriteRegistration;
+#[cfg(feature = "write-observation")]
 pub use write_tracker::WriteTracker;
+#[cfg(feature = "write-observation")]
 pub use write_tracker::WriteTrackerError;
 
 use guestmem_core::ranges::PagedRange;
@@ -47,8 +57,6 @@ pub use guestmem_core::MemoryWrite;
 pub use guestmem_core::PAGE_SIZE;
 pub use guestmem_core::Page;
 pub use guestmem_core::PageFaultError;
-pub use trycopy::AtomicOperation;
-pub use trycopy::AtomicResult;
 
 use guestmem_core::gpn_to_gpa;
 
@@ -219,6 +227,11 @@ pub struct NonLockable<T>(pub T);
 // SAFETY: the owned backing keeps its mapping and bitmaps alive. Accesses are
 // forwarded unchanged, while default subranges retain this adapter.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
+    #[cfg(feature = "write-observation")]
+    fn write_tracker(&self) -> Option<WriteTracker> {
+        self.0.write_tracker()
+    }
+
     fn mapping(&self) -> Option<NonNull<u8>> {
         self.0.mapping()
     }
@@ -404,6 +417,10 @@ impl<T: ProvideShareableRegions> DynProvideShareableRegions for T {
 /// or `write_fallback`. This allows an implementation to have a fast path using
 /// the mapping, and a slow path using the fallback functions.
 ///
+/// Fault handlers and access fallbacks may run under [`rcu()`] and must not
+/// wait for that domain's grace period. With `write-observation`, ordinary
+/// writes enter RCU even for backings without a tracker.
+///
 /// # Safety
 ///
 /// The implementor must follow the contract for each method.
@@ -485,6 +502,7 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// handles. This descriptor must remain stable; it cannot enable tracking
     /// retroactively for pointers already exposed by an unobserved view.
     /// Addresses are relative to this backing, with translation in the tracker.
+    #[cfg(feature = "write-observation")]
     fn write_tracker(&self) -> Option<WriteTracker> {
         None
     }
@@ -872,6 +890,7 @@ pub struct BitmapInfo {
 
 // SAFETY: passing through guarantees from `T`.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
+    #[cfg(feature = "write-observation")]
     fn write_tracker(&self) -> Option<WriteTracker> {
         self.as_ref().write_tracker()
     }
@@ -1002,6 +1021,7 @@ unsafe impl GuestMemoryAccess for sparse_mmap::SparseMapping {
 /// Default guest memory range type, enforcing access boundaries.
 struct GuestMemoryAccessRange {
     base: Arc<GuestMemoryInner>,
+    #[cfg(feature = "write-observation")]
     write_tracker: Option<WriteTracker>,
     offset: u64,
     len: u64,
@@ -1041,6 +1061,7 @@ impl GuestMemoryAccessRange {
 
 // SAFETY: `mapping()` is guaranteed to be valid for the lifetime of the object.
 unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
+    #[cfg(feature = "write-observation")]
     fn write_tracker(&self) -> Option<WriteTracker> {
         self.write_tracker.clone()
     }
@@ -1101,6 +1122,7 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
             self.base.debug_name.clone(),
             GuestMemoryAccessRange {
                 base: self.base.clone(),
+                #[cfg(feature = "write-observation")]
                 write_tracker: self
                     .write_tracker
                     .as_ref()
@@ -1210,17 +1232,19 @@ fn create_memory_subrange(
     len: u64,
     _allow_preemptive_locking: bool,
 ) -> Result<GuestMemory, GuestMemoryBackingError> {
-    let (memory_region, offset_in_region, region) = base.region(offset, len)?;
-    let write_tracker = memory_region
+    let (_memory_region, _offset_in_region, region) = base.region(offset, len)?;
+    #[cfg(feature = "write-observation")]
+    let write_tracker = _memory_region
         .write_tracker
         .as_ref()
-        .map(|tracker| tracker.with_offset(offset_in_region))
+        .map(|tracker| tracker.with_offset(_offset_in_region))
         .transpose()
         .map_err(|err| GuestMemoryBackingError::other(offset, err))?;
     Ok(GuestMemory::new(
         base.debug_name.clone(),
         GuestMemoryAccessRange {
             base,
+            #[cfg(feature = "write-observation")]
             write_tracker,
             offset,
             len,
@@ -1244,6 +1268,35 @@ impl<T> MultiRegionGuestMemoryAccess<T> {
             OutOfRange,
         ))?;
         Ok((imp, offset))
+    }
+}
+
+impl<T: GuestMemoryAccess> MultiRegionGuestMemoryAccess<T> {
+    fn lock_region_gpns(
+        &self,
+        gpns: &[u64],
+        lock: impl Fn(&T, &[u64]) -> Result<bool, GuestMemoryBackingError>,
+    ) -> Result<bool, GuestMemoryBackingError> {
+        let mut acquired = Vec::new();
+        let result = (|| {
+            for &gpn in gpns {
+                let (region, offset) = self.region(
+                    gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?,
+                    PAGE_SIZE64,
+                )?;
+                let relative = offset / PAGE_SIZE64;
+                if lock(region, &[relative])? {
+                    acquired.push((region, relative));
+                }
+            }
+            Ok(!acquired.is_empty())
+        })();
+        if result.is_err() {
+            for (region, relative) in acquired {
+                region.unlock_gpns(&[relative]);
+            }
+        }
+        result
     }
 }
 
@@ -1333,21 +1386,11 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
     }
 
     fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
-        let mut ret = false;
-        for gpn in gpns {
-            let (region, offset_in_region) = self.region(gpn * PAGE_SIZE64, PAGE_SIZE64)?;
-            ret |= region.lock_kernel_gpns(&[offset_in_region / PAGE_SIZE64])?;
-        }
-        Ok(ret)
+        self.lock_region_gpns(gpns, GuestMemoryAccess::lock_kernel_gpns)
     }
 
     fn lock_user_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
-        let mut ret = false;
-        for gpn in gpns {
-            let (region, offset_in_region) = self.region(gpn * PAGE_SIZE64, PAGE_SIZE64)?;
-            ret |= region.lock_user_gpns(&[offset_in_region / PAGE_SIZE64])?;
-        }
-        Ok(ret)
+        self.lock_region_gpns(gpns, GuestMemoryAccess::lock_user_gpns)
     }
 
     fn unlock_gpns(&self, gpns: &[u64]) {
@@ -1370,10 +1413,11 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 /// A wrapper around a `GuestMemoryAccess` that provides methods for safely
 /// reading and writing guest memory.
 ///
-/// Backings with a [`WriteTracker`] notify after every nonempty mediated write
-/// attempt, including failures that may have modified memory. Such views and
-/// their subranges disallow page locks, sharing, and raw mapping/IOVA exposure,
-/// since stores through those interfaces would bypass observation.
+/// With `write-observation`, backings with a `WriteTracker` notify after
+/// nonempty mediated write attempts intersecting registered pages, including
+/// failures that may have modified memory. Such views and their subranges
+/// disallow page locks, sharing, and raw mapping/IOVA exposure, since stores
+/// through those interfaces would bypass observation.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
 // node would be silly.
@@ -1391,6 +1435,7 @@ struct GuestMemoryInner<T: ?Sized = dyn DynGuestMemoryAccess> {
     /// Cached backing capabilities for hot zero-copy paths.
     supports_kernel_lock: bool,
     supports_user_lock: bool,
+    #[cfg(feature = "write-observation")]
     observed: bool,
     imp: T,
 }
@@ -1400,12 +1445,13 @@ impl<T: ?Sized> Debug for GuestMemoryInner<T> {
         f.debug_struct("GuestMemoryInner")
             .field("region_def", &self.region_def)
             .field("regions", &self.regions)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 #[derive(Debug, Clone, Default)]
 struct MemoryRegion {
+    #[cfg(feature = "write-observation")]
     write_tracker: Option<WriteTracker>,
     mapping: Option<SendPtrU8>,
     cache: Option<cached::CacheBacking>,
@@ -1459,18 +1505,13 @@ impl MemoryRegion {
             let bitmap_start = bitmap_info.map_or(0, |bi| bi.bit_offset);
             (bitmaps, bitmap_start)
         };
+        #[cfg(feature = "write-observation")]
         let write_tracker = imp.write_tracker();
-        // Cached pointer writes bypass observation, so tracked regions must
-        // use the ordinary GuestMemory access paths.
-        let cache = if write_tracker.is_none() {
-            imp.cache_backing()
-        } else {
-            None
-        };
         Self {
+            #[cfg(feature = "write-observation")]
             write_tracker,
             mapping: imp.mapping().map(SendPtrU8),
-            cache,
+            cache: imp.cache_backing(),
             #[cfg(feature = "bitmap")]
             bitmaps,
             #[cfg(feature = "bitmap")]
@@ -1575,7 +1616,7 @@ pub enum MultiRegionError {
     BackingTooLarge { backing_size: u64, region_size: u64 },
 }
 
-/// The RCU domain for cached and bitmap-checked memory access.
+/// The RCU domain for cached, bitmap-checked, and write-observation access.
 /// Backings must synchronize this domain before retiring mappings admitted
 /// through those paths. See [`GuestMemoryAccess`] for the backing contract.
 ///
@@ -1605,7 +1646,10 @@ impl GuestMemory {
 
     fn new_inner(debug_name: Arc<str>, imp: impl GuestMemoryAccess, allocated: bool) -> Self {
         let regions = vec![MemoryRegion::new(&imp)];
+        #[cfg(feature = "write-observation")]
         let observed = regions[0].write_tracker.is_some();
+        #[cfg(not(feature = "write-observation"))]
+        let observed = false;
         let supports_kernel_lock = !observed && imp.supports_kernel_lock();
         let supports_user_lock = !observed && imp.supports_user_lock();
         Self {
@@ -1621,6 +1665,7 @@ impl GuestMemory {
                 allocated,
                 supports_kernel_lock,
                 supports_user_lock,
+                #[cfg(feature = "write-observation")]
                 observed,
             }),
         }
@@ -1692,7 +1737,10 @@ impl GuestMemory {
         };
 
         imps.resize_with(region_count, || None);
+        #[cfg(feature = "write-observation")]
         let observed = regions.iter().any(|region| region.write_tracker.is_some());
+        #[cfg(not(feature = "write-observation"))]
+        let observed = false;
         let supports_kernel_lock = !observed
             && imps
                 .iter()
@@ -1713,6 +1761,7 @@ impl GuestMemory {
             allocated: false,
             supports_kernel_lock,
             supports_user_lock,
+            #[cfg(feature = "write-observation")]
             observed,
         };
 
@@ -1740,7 +1789,11 @@ impl GuestMemory {
     /// Returns `Err(self)` if there are other references to this memory (via
     /// `clone()`).
     pub fn into_inner_buf(self) -> Result<AlignedHeapMemory, Self> {
-        if !self.inner.allocated || self.inner.observed {
+        if !self.inner.allocated {
+            return Err(self);
+        }
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
             return Err(self);
         }
         // FUTURE: consider using `Any` and `Arc::downcast` once trait upcasting is stable.
@@ -1755,7 +1808,11 @@ impl GuestMemory {
     /// If this memory was created via [`GuestMemory::allocate`], returns a slice to
     /// the allocated buffer.
     pub fn inner_buf(&self) -> Option<&[AtomicU8]> {
-        if !self.inner.allocated || self.inner.observed {
+        if !self.inner.allocated {
+            return None;
+        }
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
             return None;
         }
         // FUTURE: consider using `<dyn Any>::downcast` once trait upcasting is stable.
@@ -1768,7 +1825,11 @@ impl GuestMemory {
     /// no other references to it, returns a mutable slice to the backing
     /// buffer.
     pub fn inner_buf_mut(&mut self) -> Option<&mut [u8]> {
-        if !self.inner.allocated || self.inner.observed {
+        if !self.inner.allocated {
+            return None;
+        }
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
             return None;
         }
         let inner = Arc::get_mut(&mut self.inner)?;
@@ -1783,6 +1844,7 @@ impl GuestMemory {
         GuestMemory::new("empty", Empty)
     }
 
+    #[cold]
     fn wrap_err(
         &self,
         gpa_len: Option<(u64, u64)>,
@@ -1815,6 +1877,7 @@ impl GuestMemory {
         self.with_op(Some((offset, len)), GuestMemoryOperation::Subrange, || {
             let allow_preemptive_locking = allow_preemptive_locking && self.supports_kernel_lock();
             // A custom view could lock or expose memory without observation.
+            #[cfg(feature = "write-observation")]
             if self.inner.observed {
                 return create_memory_subrange(self.inner.clone(), offset, len, false);
             }
@@ -1845,7 +1908,11 @@ impl GuestMemory {
     /// Returns `None` if there is more than one region or if the memory is not
     /// mapped, usermode locking is unsupported, or external writes are observed.
     pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
-        if !self.inner.supports_user_lock || self.inner.observed {
+        if !self.inner.supports_user_lock {
+            return None;
+        }
+        #[cfg(feature = "write-observation")]
+        if self.inner.observed {
             return None;
         }
         if let [region] = self.inner.regions.as_slice() {
@@ -1864,6 +1931,7 @@ impl GuestMemory {
     /// Gets the IO address for DMAing to `gpa` from a user-mode driver not
     /// going through an IOMMU.
     pub fn iova(&self, gpa: u64) -> Option<u64> {
+        #[cfg(feature = "write-observation")]
         if self.inner.observed {
             return None;
         }
@@ -1874,6 +1942,7 @@ impl GuestMemory {
     /// Returns a sharing object if this memory supports
     /// file-based sharing. See [`GuestMemorySharing`].
     pub fn sharing(&self) -> Option<GuestMemorySharing> {
+        #[cfg(feature = "write-observation")]
         if self.inner.observed {
             return None;
         }
@@ -1898,17 +1967,18 @@ impl GuestMemory {
         self.inner.supports_user_lock
     }
 
-    /// Gets a pointer to the VA range for `gpa..gpa+len`.
+    /// Gets a pointer to a previously resolved VA range.
     ///
-    /// Returns `Ok(None)` if there is no mapping. Returns `Err(_)` if the
-    /// memory is out of range.
+    /// `region` and `offset` must come from resolving `gpa..gpa+len` with
+    /// `GuestMemoryInner::region`. Returns `Ok(None)` if there is no mapping.
     fn mapping_range(
         &self,
+        region: &MemoryRegion,
+        offset: u64,
         access_type: AccessType,
         gpa: u64,
         len: usize,
     ) -> Result<Option<*mut u8>, GuestMemoryBackingError> {
-        let (region, offset, _) = self.inner.region(gpa, len as u64)?;
         if let Some(SendPtrU8(ptr)) = region.mapping {
             loop {
                 // SAFETY: offset + len is checked by `region()` to be inside the VA range.
@@ -1947,73 +2017,91 @@ impl GuestMemory {
     /// If there is no mapping for the memory, or if the fault handler requests
     /// it, call `fallback` instead. `fallback` will not be called unless `gpa`
     /// and `len` are in range.
-    fn run_on_mapping<T, P>(
+    fn run_on_mapping<const WRITE: bool, T, P>(
         &self,
-        access_type: AccessType,
         gpa: u64,
         len: usize,
         mut param: P,
         mut f: impl FnMut(&mut P, *mut u8) -> Result<T, trycopy::MemoryError>,
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
-        let attempt = if self.inner.observed && access_type == AccessType::Write && len != 0 {
-            let (region, offset, _) = self.inner.region(gpa, len as u64)?;
-            region
-                .write_tracker
-                .as_ref()
-                .map(|tracker| tracker.begin_write(offset, len))
-                .transpose()
-                .map_err(|err| {
-                    GuestMemoryBackingError::new(GuestMemoryErrorKind::OutOfRange, gpa, err)
-                })?
-        } else {
-            None
-        };
-        let op = || {
-            let Some(mapping) = self.mapping_range(access_type, gpa, len)? else {
-                return fallback(&mut param);
+        let op = |#[cfg(feature = "write-observation")] scope: Option<&cached::AccessScope>| {
+            let access_type = if WRITE {
+                AccessType::Write
+            } else {
+                AccessType::Read
             };
-
-            // Try until the fault fails to resolve.
-            loop {
-                match f(&mut param, mapping) {
-                    Ok(t) => return Ok(t),
-                    Err(fault) => match fault.kind() {
-                        trycopy::MemoryErrorKind::UnalignedAtomicAccess
-                        | trycopy::MemoryErrorKind::UnsupportedAtomicAccess => {
-                            return Err(GuestMemoryBackingError::other(gpa, fault));
-                        }
-                        trycopy::MemoryErrorKind::AccessViolation => {
-                            match self.inner.imp.page_fault(
-                                gpa + fault.offset() as u64,
-                                len - fault.offset(),
-                                access_type == AccessType::Write,
-                                false,
-                            ) {
-                                PageFaultAction::Fail(err) => {
-                                    return Err(GuestMemoryBackingError::new(
-                                        err.kind,
-                                        gpa + fault.offset() as u64,
-                                        err.err,
-                                    ));
-                                }
-                                PageFaultAction::Retry => {}
-                                PageFaultAction::Fallback => return fallback(&mut param),
-                            }
-                        }
-                    },
+            let (region, offset, _) = self.inner.region(gpa, len as u64)?;
+            #[cfg(feature = "write-observation")]
+            let attempt = match region.write_tracker.as_ref().filter(|_| WRITE && len != 0) {
+                Some(tracker) => {
+                    tracker
+                        .validate_end(offset + len as u64)
+                        .map_err(|err| err.into_backing_error(gpa))?;
+                    tracker
+                        .scoped(scope.expect("observed writes have an RCU scope"))
+                        .begin_write(offset, len)
                 }
-            }
+                None => write_tracker::WriteAttempt::unobserved(),
+            };
+            let result = (|| {
+                let Some(mapping) = self.mapping_range(region, offset, access_type, gpa, len)?
+                else {
+                    return fallback(&mut param);
+                };
+
+                // Try until the fault fails to resolve.
+                loop {
+                    match f(&mut param, mapping) {
+                        Ok(t) => return Ok(t),
+                        Err(fault) => match fault.kind() {
+                            trycopy::MemoryErrorKind::UnalignedAtomicAccess
+                            | trycopy::MemoryErrorKind::UnsupportedAtomicAccess => {
+                                return Err(GuestMemoryBackingError::other(gpa, fault));
+                            }
+                            trycopy::MemoryErrorKind::AccessViolation => {
+                                match self.inner.imp.page_fault(
+                                    gpa + fault.offset() as u64,
+                                    len - fault.offset(),
+                                    WRITE,
+                                    false,
+                                ) {
+                                    PageFaultAction::Fail(err) => {
+                                        return Err(GuestMemoryBackingError::new(
+                                            err.kind,
+                                            gpa + fault.offset() as u64,
+                                            err.err,
+                                        ));
+                                    }
+                                    PageFaultAction::Retry => {}
+                                    PageFaultAction::Fallback => return fallback(&mut param),
+                                }
+                            }
+                        },
+                    }
+                }
+            })();
+            #[cfg(feature = "write-observation")]
+            attempt.finish();
+            result
         };
-        // If the `bitmap` feature is enabled, run the function in an RCU
-        // critical section. This will allow callers to flush concurrent
-        // accesses after bitmap updates.
-        #[cfg(feature = "bitmap")]
-        let result = rcu().run(op);
-        #[cfg(not(feature = "bitmap"))]
-        let result = op();
-        drop(attempt);
-        result
+        #[cfg(feature = "write-observation")]
+        {
+            // Observation also requires RCU without permission bitmaps.
+            if cfg!(feature = "bitmap") || WRITE {
+                cached::with_access(|scope| op(Some(scope)))
+            } else {
+                op(None)
+            }
+        }
+        #[cfg(all(feature = "bitmap", not(feature = "write-observation")))]
+        {
+            rcu().run(op)
+        }
+        #[cfg(not(any(feature = "bitmap", feature = "write-observation")))]
+        {
+            op()
+        }
     }
 
     /// # Safety
@@ -2028,8 +2116,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             len,
             (),
@@ -2084,8 +2171,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             len,
             (),
@@ -2110,8 +2196,7 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
-        self.run_on_mapping(
-            AccessType::Read,
+        self.run_on_mapping::<false, _, _>(
             gpa,
             len,
             (),
@@ -2172,8 +2257,7 @@ impl GuestMemory {
         // Note that this is const, so the match below will compile out.
         let len = size_of::<T>();
         self.with_op(Some((gpa, len as u64)), GuestMemoryOperation::Write, || {
-            self.run_on_mapping(
-                AccessType::Write,
+            self.run_on_mapping::<true, _, _>(
                 gpa,
                 len,
                 (),
@@ -2218,8 +2302,7 @@ impl GuestMemory {
             GuestMemoryOperation::CompareExchange,
             || {
                 // Assume that if write is allowed, then read is allowed.
-                self.run_on_mapping(
-                    AccessType::Write,
+                self.run_on_mapping::<true, _, _>(
                     gpa,
                     len,
                     (),
@@ -2239,54 +2322,6 @@ impl GuestMemory {
                         Ok(if success { Ok(new) } else { Err(current) })
                     },
                 )
-            },
-        )
-    }
-
-    /// Performs one native x86 atomic operation on a naturally aligned operand.
-    ///
-    /// `width` is 1, 2, 4, or 8 bytes (bit operations require at least 2).
-    /// Exchange and fetch-add return the old value; other operations return
-    /// guest flags with the instruction's defined flags replaced. ADC/SBB take
-    /// their carry input from `flags`. Bit indices are reduced modulo the
-    /// operand's bit width.
-    ///
-    /// This requires writable directly mapped memory. Backings requesting
-    /// fallback access are unsupported; no operation is synthesized with CAS.
-    // xtask-fmt allow-target-arch cpu-intrinsic
-    #[cfg(target_arch = "x86_64")]
-    pub fn atomic(
-        &self,
-        address: u64,
-        width: u8,
-        operation: AtomicOperation,
-        source: u64,
-        flags: u64,
-    ) -> Result<AtomicResult, GuestMemoryError> {
-        self.with_op(
-            Some((address, u64::from(width))),
-            GuestMemoryOperation::Write,
-            || {
-                operation
-                    .validate(address, width)
-                    .map_err(|err| GuestMemoryBackingError::other(address, err))?;
-                self.run_on_mapping(
-                    AccessType::Write,
-                    address,
-                    usize::from(width),
-                    (),
-                    |(), dest| {
-                        // SAFETY: run_on_mapping guards a reserved operand and
-                        // write permission throughout this closure.
-                        match unsafe { trycopy::try_atomic(dest, width, operation, source, flags) }
-                        {
-                            Err(trycopy::AtomicError::Memory(err)) => Err(err),
-                            result => Ok(result),
-                        }
-                    },
-                    |()| Err(GuestMemoryBackingError::other(address, NoFallback)),
-                )?
-                .map_err(|err| GuestMemoryBackingError::other(address, err))
             },
         )
     }
@@ -2318,8 +2353,7 @@ impl GuestMemory {
         gpa: u64,
     ) -> Result<T, GuestMemoryBackingError> {
         let len = size_of::<T>();
-        self.run_on_mapping(
-            AccessType::Read,
+        self.run_on_mapping::<false, _, _>(
             gpa,
             len,
             (),
@@ -2400,8 +2434,7 @@ impl GuestMemory {
     /// [`GuestMemory::supports_kernel_lock`]. A non-mapping backing therefore fails
     /// with a clear error rather than silently taking an unsupported path.
     fn probe_mapped_page_writable(&self, gpa: u64) -> Result<(), GuestMemoryBackingError> {
-        self.run_on_mapping(
-            AccessType::Write,
+        self.run_on_mapping::<true, _, _>(
             gpa,
             1,
             (),
@@ -2461,20 +2494,16 @@ impl GuestMemory {
                 let gpa = gpns.first().map_or(0, |&gpn| gpn.wrapping_mul(PAGE_SIZE64));
                 return Err(GuestMemoryBackingError::other(gpa, NotLockable));
             }
+            let mut lock = PendingPageLock::acquire(&self.inner, gpns, with_kernel_access)?;
             let mut pages = Vec::with_capacity(gpns.len());
             for &gpn in gpns {
                 let gpa = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
                 let page = self.probe_page_for_lock(access, with_kernel_access, gpa)?;
                 pages.push(PagePtr(page));
             }
-            let store_gpns = if with_kernel_access {
-                self.inner.imp.lock_kernel_gpns(gpns)?
-            } else {
-                self.inner.imp.lock_user_gpns(gpns)?
-            };
             Ok(LockedPages {
                 pages: pages.into_boxed_slice(),
-                gpns: store_gpns.then(|| gpns.to_vec().into_boxed_slice()),
+                gpns: lock.gpns.take(),
                 mem: self.inner.clone(),
             })
         })
@@ -2517,8 +2546,9 @@ impl GuestMemory {
     ///
     /// Panics if the requested buffer is out of range.
     fn dangerous_access_pre_locked_memory(&self, gpa: u64, len: usize) -> &[AtomicU8] {
+        let (region, offset, _) = self.inner.region(gpa, len as u64).unwrap();
         let addr = self
-            .mapping_range(AccessType::Write, gpa, len)
+            .mapping_range(region, offset, AccessType::Write, gpa, len)
             .unwrap()
             .unwrap();
         // SAFETY: addr..addr+len is checked above to be a valid VA range. It's
@@ -2652,6 +2682,7 @@ impl GuestMemory {
                 let gpa = gpns.first().map_or(0, |&gpn| gpn.wrapping_mul(PAGE_SIZE64));
                 return Err(GuestMemoryBackingError::other(gpa, NotLockable));
             }
+            let mut lock = PendingPageLock::acquire(&self.inner, gpns, true)?;
             for &gpn in gpns {
                 let gpa = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
                 self.probe_page_for_lock(access, true, gpa)?;
@@ -2662,10 +2693,9 @@ impl GuestMemory {
                     self.dangerous_access_pre_locked_memory(range.start, range.len() as usize),
                 );
             }
-            let store_gpns = self.inner.imp.lock_kernel_gpns(paged_range.gpns())?;
             Ok(LockedRangeImpl {
                 mem: &self.inner,
-                gpns: store_gpns.then(|| paged_range.gpns().to_vec().into_boxed_slice()),
+                gpns: lock.gpns.take(),
                 inner: locked_range,
             })
         })
@@ -2720,6 +2750,43 @@ impl GuestMemoryInner {
     }
 }
 
+struct PendingPageLock<'a> {
+    mem: &'a GuestMemoryInner,
+    gpns: Option<Box<[u64]>>,
+}
+
+impl<'a> PendingPageLock<'a> {
+    fn acquire(
+        mem: &'a GuestMemoryInner,
+        gpns: &[u64],
+        kernel: bool,
+    ) -> Result<Self, GuestMemoryBackingError> {
+        for &gpn in gpns {
+            mem.region(
+                gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?,
+                PAGE_SIZE64,
+            )?;
+        }
+        let needs_unlock = if kernel {
+            mem.imp.lock_kernel_gpns(gpns)?
+        } else {
+            mem.imp.lock_user_gpns(gpns)?
+        };
+        Ok(Self {
+            mem,
+            gpns: needs_unlock.then(|| gpns.to_vec().into_boxed_slice()),
+        })
+    }
+}
+
+impl Drop for PendingPageLock<'_> {
+    fn drop(&mut self) {
+        if let Some(gpns) = &self.gpns {
+            self.mem.imp.unlock_gpns(gpns);
+        }
+    }
+}
+
 pub struct LockedPages {
     pages: Box<[PagePtr]>,
     gpns: Option<Box<[u64]>>,
@@ -2739,7 +2806,7 @@ impl Debug for LockedPages {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LockedPages")
             .field("page_count", &self.pages.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -2784,7 +2851,12 @@ impl UserLockedPages {
 /// to which the guest pages are mapped.
 /// The range may only partially span the first and last page and must fully span all
 /// intermediate pages.
-pub trait LockedRange<'a> {
+///
+/// # Safety
+///
+/// Implementations must not expose the supplied references beyond the lifetime
+/// of the owning `LockedRangeImpl`, including when construction unwinds.
+pub unsafe trait LockedRange<'a> {
     /// Adds a sub-range to this range.
     fn push_sub_range(&mut self, sub_range: &'a [AtomicU8]);
 }
@@ -2924,6 +2996,7 @@ mod tests {
         mapping: SparseMapping,
         lockable: bool,
         unlock_required: bool,
+        reject_lock: bool,
         operations: Mutex<Vec<LockOperation>>,
     }
 
@@ -2935,6 +3008,7 @@ mod tests {
                 mapping,
                 lockable,
                 unlock_required,
+                reject_lock: false,
                 operations: Mutex::new(Vec::new()),
             }
         }
@@ -2963,6 +3037,9 @@ mod tests {
         }
 
         fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
+            if self.reject_lock {
+                return Err(GuestMemoryBackingError::other(0, super::NotLockable));
+            }
             self.operations
                 .lock()
                 .push(LockOperation::Lock(gpns.to_vec()));
@@ -3494,6 +3571,45 @@ mod tests {
         assert!(inner.take_events().is_empty());
     }
 
+    #[test]
+    fn failed_lock_probe_releases_registered_pages() {
+        let backing = Arc::new(LockMapping::new(PAGE_SIZE * 2, true, true));
+        backing.mapping.unmap(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let memory = GuestMemory::new("probe-rollback", backing.clone());
+        for kernel in [false, true] {
+            assert!(lock_pages(&memory, AccessType::Read, kernel, &[0, 1]).is_err());
+            assert_eq!(
+                backing.take_operations(),
+                [
+                    LockOperation::Lock(vec![0, 1]),
+                    LockOperation::Unlock(vec![0, 1])
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn multi_region_lock_failure_releases_prior_regions() {
+        let first = Arc::new(LockMapping::new(PAGE_SIZE, true, true));
+        let mut second = LockMapping::new(PAGE_SIZE, true, true);
+        second.reject_lock = true;
+        let second = Arc::new(second);
+        let memory = GuestMemory::new_multi_region(
+            "lock-rollback",
+            2 * PAGE_SIZE64,
+            vec![Some(first.clone()), Some(second.clone())],
+        )
+        .unwrap();
+        for kernel in [false, true] {
+            assert!(lock_pages(&memory, AccessType::Read, kernel, &[0, 2]).is_err());
+            assert_eq!(
+                first.take_operations(),
+                [LockOperation::Lock(vec![0]), LockOperation::Unlock(vec![0])]
+            );
+            assert!(second.take_operations().is_empty());
+        }
+    }
+
     /// An implementation of a GuestMemoryAccess trait that expects all of
     /// guest memory to be mapped at a given base, with mmap or the Windows
     /// equivalent. Pages that are not backed by RAM will return failure
@@ -3811,207 +3927,6 @@ mod tests {
             let mut actual = [0; 32];
             gm.read_at(0, &mut actual).unwrap();
             assert_eq!(actual, expected);
-        }
-    }
-
-    // xtask-fmt allow-target-arch cpu-intrinsic
-    #[cfg(target_arch = "x86_64")]
-    mod native_atomic {
-        use super::*;
-        use crate::AtomicOperation;
-        use crate::AtomicOperation::*;
-        use crate::AtomicResult;
-        use test_with_tracing::test;
-
-        const OPERATIONS: [AtomicOperation; 16] = [
-            Exchange,
-            FetchAdd,
-            Add,
-            Adc,
-            Sub,
-            Sbb,
-            And,
-            Or,
-            Xor,
-            Inc,
-            Dec,
-            Neg,
-            Not,
-            BitSet,
-            BitReset,
-            BitComplement,
-        ];
-
-        #[test]
-        fn atomic_mapping_faults_and_read_only_operands() {
-            let gm = GuestMemory::new("atomic", FaultingMapping::new(PAGE_SIZE * 4));
-            for width in [1, 2, 4, 8] {
-                for operation in OPERATIONS {
-                    if width == 1 && matches!(operation, BitSet | BitReset | BitComplement) {
-                        continue;
-                    }
-                    // This page cannot be resolved.
-                    assert!(gm.atomic(0, width, operation, 1, 1).is_err());
-                    // Resolve a read-only page, then verify every RMW faults
-                    // without changing even an already-zero operand.
-                    assert_eq!(gm.read_plain::<u64>(2 * PAGE_SIZE64).unwrap(), 0);
-                    assert!(gm.atomic(2 * PAGE_SIZE64, width, operation, 1, 1).is_err());
-                    assert_eq!(gm.read_plain::<u64>(2 * PAGE_SIZE64).unwrap(), 0);
-                }
-            }
-            // A write fault can resolve and retry the single instruction.
-            assert_eq!(
-                gm.atomic(PAGE_SIZE64, 8, FetchAdd, 9, 0).unwrap(),
-                AtomicResult::Value(0)
-            );
-            assert_eq!(gm.read_plain::<u64>(PAGE_SIZE64).unwrap(), 9);
-            assert!(gm.atomic(4 * PAGE_SIZE64, 8, Add, 1, 0).is_err());
-            assert!(gm.atomic(u64::MAX - 7, 8, Add, 1, 0).is_err());
-        }
-
-        #[test]
-        fn atomic_invalid_inputs_and_fallback_are_nonmutating() {
-            struct FallbackOnly {
-                mapping: Option<SparseMapping>,
-            }
-            // SAFETY: this backing exposes no pointers, and fallback is never
-            // allowed to perform an atomic operation.
-            unsafe impl GuestMemoryAccess for FallbackOnly {
-                fn mapping(&self) -> Option<NonNull<u8>> {
-                    self.mapping
-                        .as_ref()
-                        .and_then(|mapping| NonNull::new(mapping.as_ptr().cast()))
-                }
-
-                fn max_address(&self) -> u64 {
-                    PAGE_SIZE64
-                }
-
-                fn page_fault(
-                    &self,
-                    _address: u64,
-                    _len: usize,
-                    write: bool,
-                    _bitmap_failure: bool,
-                ) -> PageFaultAction {
-                    assert!(write);
-                    PageFaultAction::Fallback
-                }
-
-                fn compare_exchange_fallback(
-                    &self,
-                    _address: u64,
-                    _current: &mut [u8],
-                    _new: &[u8],
-                ) -> Result<bool, GuestMemoryBackingError> {
-                    panic!("native atomic must not fall back to compare-exchange");
-                }
-            }
-
-            for mapping in [None, Some(SparseMapping::new(PAGE_SIZE).unwrap())] {
-                let fallback = GuestMemory::new("fallback", FallbackOnly { mapping });
-                for operation in OPERATIONS {
-                    let error = fallback.atomic(0, 8, operation, 1, 0).unwrap_err();
-                    assert!(
-                        std::error::Error::source(&error)
-                            .unwrap()
-                            .to_string()
-                            .contains("no fallback")
-                    );
-                }
-            }
-
-            let gm = GuestMemory::allocate(PAGE_SIZE);
-            gm.write_plain(0, &0x1234_5678_9abc_def0u64).unwrap();
-            for width in [0, 3, 5, 16, 255] {
-                assert!(gm.atomic(0, width, Add, 1, 0).is_err());
-            }
-            for width in [2, 4, 8] {
-                assert!(gm.atomic(1, width, Exchange, 0, 0).is_err());
-            }
-            for operation in [BitSet, BitReset, BitComplement] {
-                assert!(gm.atomic(0, 1, operation, 0, 0).is_err());
-            }
-            assert_eq!(gm.read_plain::<u64>(0).unwrap(), 0x1234_5678_9abc_def0);
-        }
-
-        #[test]
-        fn atomic_concurrent_add_and_fetch_add() {
-            let gm = GuestMemory::allocate(PAGE_SIZE);
-            let tickets = std::thread::scope(|scope| {
-                let threads: Vec<_> = (0..4)
-                    .map(|_| {
-                        let gm = &gm;
-                        scope.spawn(move || {
-                            let mut tickets = Vec::new();
-                            for _ in 0..1000 {
-                                assert!(matches!(
-                                    gm.atomic(0, 8, Add, 1, 0).unwrap(),
-                                    AtomicResult::Flags(_)
-                                ));
-                                let AtomicResult::Value(old) =
-                                    gm.atomic(0, 8, FetchAdd, 1, 0).unwrap()
-                                else {
-                                    panic!("fetch-add must return the old value");
-                                };
-                                tickets.push(old);
-                            }
-                            tickets
-                        })
-                    })
-                    .collect();
-                threads
-                    .into_iter()
-                    .flat_map(|thread| thread.join().unwrap())
-                    .collect::<Vec<_>>()
-            });
-            let mut sorted = tickets;
-            sorted.sort_unstable();
-            assert!(sorted.windows(2).all(|pair| pair[0] < pair[1]));
-            assert!(sorted.iter().all(|&ticket| ticket < 8000));
-            assert_eq!(gm.read_plain::<u64>(0).unwrap(), 8000);
-        }
-
-        #[cfg(feature = "bitmap")]
-        #[test]
-        fn atomic_checks_write_bitmap() {
-            struct WriteDeniedMapping {
-                mapping: SparseMapping,
-                bitmap: Box<[u8; 2]>,
-            }
-
-            // SAFETY: the mapping and both permission bytes live for the
-            // backing's lifetime.
-            unsafe impl GuestMemoryAccess for WriteDeniedMapping {
-                fn mapping(&self) -> Option<NonNull<u8>> {
-                    NonNull::new(self.mapping.as_ptr().cast())
-                }
-
-                fn max_address(&self) -> u64 {
-                    PAGE_SIZE64
-                }
-
-                fn access_bitmap(&self) -> Option<crate::BitmapInfo> {
-                    Some(crate::BitmapInfo {
-                        read_bitmap: NonNull::from(&self.bitmap[0]),
-                        write_bitmap: NonNull::from(&self.bitmap[1]),
-                        bit_offset: 0,
-                    })
-                }
-            }
-
-            let mapping = SparseMapping::new(PAGE_SIZE).unwrap();
-            mapping.alloc(0, PAGE_SIZE).unwrap();
-            let gm = GuestMemory::new(
-                "bitmap",
-                WriteDeniedMapping {
-                    mapping,
-                    bitmap: Box::new([1, 0]),
-                },
-            );
-            assert_eq!(gm.read_plain::<u64>(0).unwrap(), 0);
-            assert!(gm.atomic(0, 8, Exchange, 1, 0).is_err());
-            assert_eq!(gm.read_plain::<u64>(0).unwrap(), 0);
         }
     }
 

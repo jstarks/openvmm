@@ -13,30 +13,60 @@
 //! time and devices need a driver independent of that thread. HLT releases
 //! the mapping lease, and a host yield does not unhalt the guest.
 
-use crate::native_memory::{PartitionMemory, RamError};
-use crate::write_watch::{Watched, WriteWatch};
-use crate::{state_from_registers, update_registers};
+use crate::native_memory::PartitionMemory;
+use crate::native_memory::RamError;
+use crate::state_from_registers;
+use crate::update_registers;
+use crate::write_watch::Watched;
+use crate::write_watch::WriteWatch;
 use hvdef::Vtl;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Wake, Waker};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Wake;
+use std::task::Waker;
+use strudel::CpuState;
 pub use strudel::DecodeDiagnostics;
-use strudel::{CpuState, Machine, Stop as BatchStop, VpControl};
+use strudel::Machine;
+use strudel::Stop as BatchStop;
+use strudel::VpControl;
+use virt::BindProcessor;
+use virt::Hypervisor;
+use virt::InitialVpStateSource;
+use virt::NeedsYield;
+use virt::Partition;
+use virt::PartitionCapabilities;
+use virt::PartitionConfig;
+use virt::PartitionMemoryMap;
+use virt::PlatformInfo;
+use virt::Processor;
+use virt::ProtoPartition;
+use virt::ProtoPartitionConfig;
+use virt::ProtoPartitionIsolation;
+use virt::StopVp;
+use virt::VpHaltReason;
+use virt::VpIndex;
 use virt::io::CpuIo;
-use virt::vp::{self, AccessVpState};
-use virt::x86::{SegmentRegister, TableRegister};
-use virt::{
-    BindProcessor, Hypervisor, InitialVpStateSource, NeedsYield, Partition, PartitionCapabilities,
-    PartitionConfig, PartitionMemoryMap, PlatformInfo, Processor, ProtoPartition,
-    ProtoPartitionConfig, ProtoPartitionIsolation, StopVp, VpHaltReason, VpIndex,
-};
-use vmcore::vmtime::{VmTimeAccess, VmTimeSource};
+use virt::vp::AccessVpState;
+use virt::vp::{self};
+use virt::x86::SegmentRegister;
+use virt::x86::TableRegister;
+use vmcore::vmtime::VmTimeAccess;
+use vmcore::vmtime::VmTimeSource;
+use x86_system::Config;
+use x86_system::EventDiagnostic;
+use x86_system::Injection;
+use x86_system::State;
+use x86_system::Tables;
+use x86_system::WordAccess;
 use x86_system::arch::apic::registers::LocalApic;
-use x86_system::arch::system::{self, SegmentState, SystemState};
+use x86_system::arch::system::SegmentState;
+use x86_system::arch::system::SystemState;
+use x86_system::arch::system::{self};
 use x86_system::mmu::translate::RunError;
 use x86_system::mmu::translate::io::IoReply;
-use x86_system::{Config, EventDiagnostic, Injection, State, Tables, WordAccess};
 
 #[cfg(feature = "flight-recorder")]
 #[path = "backend_flight.rs"]
@@ -878,13 +908,14 @@ impl EmuPartition {
         self.writes.tracker()
     }
 
-    /// Captures physical code after revoking CPU writes and excluding DMA writes.
+    /// Captures physical code after stopping VPs and publishing write observation.
     ///
     /// Every external writer must use this prototype's observed memory backing.
     /// The result is a backing observation, not guest execute authorization;
     /// instruction fetch permissions and current translation remain separate.
-    /// This kicks a running VP and waits for its memory lease. Do not call
-    /// from inside that lease or while holding the external write-registration gate.
+    /// External writes may proceed during the read and revoke the result; this
+    /// is not an atomic snapshot. This kicks running VPs and waits for their
+    /// memory leases. Do not call from inside such a lease or a guestmem RCU scope.
     pub fn capture_code<const N: usize>(&self, address: u64) -> Result<Watched<[u8; N]>, RamError> {
         self.ram.capture_code(address)
     }

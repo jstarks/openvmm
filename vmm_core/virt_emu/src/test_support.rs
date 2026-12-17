@@ -5,8 +5,10 @@
 //! Budgeted runs are compared with uninterrupted runs on independent RAM images;
 //! independent architectural expectations remain in the core's memory/event contracts.
 
-use x86_system::arch::system::{SegmentState, SystemState};
-use x86_system::execute::{Batch, Machine};
+use x86_system::arch::system::SegmentState;
+use x86_system::arch::system::SystemState;
+use x86_system::execute::Batch;
+use x86_system::execute::Machine;
 use x86_system::memory::physical::PhysicalRam;
 use x86_system::mmu::translate::RunError;
 use x86_system::reference::ReferenceMachine;

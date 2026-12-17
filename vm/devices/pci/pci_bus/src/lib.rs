@@ -543,7 +543,8 @@ struct AddressRegister {
 mod tests {
     use super::*;
     use chipset_device::pio::ExternallyManagedPortIoIntercepts;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
     use vmcore::save_restore::SaveRestore;
 
     struct Offsets(Arc<AtomicU64>);

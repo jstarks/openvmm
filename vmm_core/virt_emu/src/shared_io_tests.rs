@@ -1,13 +1,20 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::shared_event_tests::{backing, fixture};
+use super::shared_event_tests::backing;
+use super::shared_event_tests::fixture;
 use super::test_support::RunDecoded;
 use test_with_tracing::test;
-use x86_system::execute::{BatchStop, Machine, Tick};
-use x86_system::mmu::translate::io::{IoReply, IoRoute};
-use x86_system::mmu::translate::{Reply, RunError, perform};
-use x86_system::{CpuState, WordAccess};
+use x86_system::CpuState;
+use x86_system::WordAccess;
+use x86_system::execute::BatchStop;
+use x86_system::execute::Machine;
+use x86_system::execute::Tick;
+use x86_system::mmu::translate::Reply;
+use x86_system::mmu::translate::RunError;
+use x86_system::mmu::translate::io::IoReply;
+use x86_system::mmu::translate::io::IoRoute;
+use x86_system::mmu::translate::perform;
 
 const CODE: u64 = 0x10000;
 const DEVICE: u64 = 0x20000;

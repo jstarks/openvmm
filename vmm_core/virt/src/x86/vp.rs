@@ -987,7 +987,7 @@ impl Debug for Apic {
         f.debug_struct("Apic")
             .field("apic_base", &format_args!("{:#x}", apic_base))
             .field("registers", &format_args!("{:#x?}", registers))
-            .field("registers", &format_args!("{:#x?}", auto_eoi))
+            .field("auto_eoi", &format_args!("{:#x?}", auto_eoi))
             .finish()
     }
 }
@@ -2449,6 +2449,7 @@ mod tests {
             vendor: x86defs::cpuid::Vendor::INTEL,
             hv1: false,
             hv1_reference_tsc_page: false,
+            clock_frequencies: None,
             xsave,
             x2apic: false,
             x2apic_enabled: false,
@@ -2460,6 +2461,7 @@ mod tests {
             tsc_deadline: false,
             vtom: None,
             physical_address_width: 48,
+            mtrrs: false,
             snp_c_bit: None,
             can_freeze_time: false,
             xsaves_state_bv_broken,

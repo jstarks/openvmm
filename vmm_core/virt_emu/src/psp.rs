@@ -5,14 +5,19 @@
 
 use guestmem::GuestMemory;
 use mesh::MeshPayload;
-use pci_resources::{ResolvePciDeviceHandleParams, ResolvedPciDevice};
+use pci_resources::ResolvePciDeviceHandleParams;
+use pci_resources::ResolvedPciDevice;
 use std::convert::Infallible;
-use strudel_snp_firmware::{Firmware, Memory};
+use strudel_snp_firmware::Firmware;
+use strudel_snp_firmware::Memory;
+use vm_resource::AsyncResolveResource;
+use vm_resource::IntoResource;
+use vm_resource::PlatformResource;
+use vm_resource::ResolveError;
+use vm_resource::ResourceId;
+use vm_resource::ResourceResolver;
+use vm_resource::declare_static_async_resolver;
 use vm_resource::kind::PciDeviceHandleKind;
-use vm_resource::{
-    AsyncResolveResource, IntoResource, PlatformResource, ResolveError, ResourceId,
-    ResourceResolver, declare_static_async_resolver,
-};
 use x86_system::arch::snp::RmpLayout;
 use x86_system::memory::physical::RmpDomain;
 
@@ -108,7 +113,9 @@ impl ResourceId<PciDeviceHandleKind> for PspSnpBootstrapHandle {
     const ID: &'static str = pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID;
 }
 
-pub use pci_resources::{SNP_BOOTSTRAP_RMP_BASE, SNP_BOOTSTRAP_RMP_END, snp_bootstrap_rmp};
+pub use pci_resources::SNP_BOOTSTRAP_RMP_BASE;
+pub use pci_resources::SNP_BOOTSTRAP_RMP_END;
+pub use pci_resources::snp_bootstrap_rmp;
 
 /// Resolves the Strudel PSP endpoint.
 pub struct PspResolver;

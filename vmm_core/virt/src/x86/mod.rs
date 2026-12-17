@@ -67,8 +67,8 @@ pub struct X86PartitionCapabilities {
     pub hv1: bool,
     /// The reference TSC page is available.
     pub hv1_reference_tsc_page: bool,
-    /// Backend-supplied, immutable guest clock rates; `None` when either
-    /// clock is unavailable or its frequency is unknown.
+    /// Backend-supplied, immutable guest clock rates, when both are known.
+    /// Required only for unenlightened X64 UEFI boot.
     pub clock_frequencies: Option<ClockFrequencies>,
     /// Xsave information.
     pub xsave: XsaveCapabilities,

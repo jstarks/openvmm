@@ -9,6 +9,20 @@
 //! all the different possible resource types (e.g. via an `enum`). VMMs can
 //! link in different resource resolvers to support different resource types
 //! depending on compile-time configuration.
+//!
+//! For VM devices, the control process normally constructs the resource
+//! descriptions and sends them in the VM configuration. These descriptions
+//! should use identifiers the control process knows. For example, a resource
+//! for memory assigned to a guest NUMA node names the node, not the guest
+//! address that the worker will assign later.
+//!
+//! The worker registers resolvers with any runtime state they need, then
+//! resolves the supplied resources. Use resolver state for VM-wide services
+//! or resolved topology, and [`CanResolveTo::Input`] for context supplied at
+//! each resolution call. A resource kind describes the common output, while
+//! concrete payloads belong with the provider's configuration definitions.
+//! Device payloads refer to dependencies by their resource kind so that a
+//! different provider can be substituted without changing the device.
 
 // UNSAFETY: Uses transmute to allow for type erasure.
 #![expect(unsafe_code)]
@@ -109,7 +123,9 @@ impl<K: ResourceKind> Resource<K> {
 
 impl<K: ResourceKind> std::fmt::Debug for Resource<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Resource").field("id", &self.id).finish()
+        f.debug_struct("Resource")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 

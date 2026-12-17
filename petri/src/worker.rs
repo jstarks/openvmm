@@ -72,6 +72,19 @@ impl Worker {
         Ok(())
     }
 
+    pub(crate) async fn resize_ram(&self, node: u32, memory_bytes: u64) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::ResizeRam, (node, memory_bytes))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn query_memory(
+        &self,
+    ) -> anyhow::Result<Vec<openvmm_defs::rpc::NodeMemoryState>> {
+        Ok(self.rpc.call_failable(VmRpc::QueryMemory, ()).await?)
+    }
+
     pub(crate) async fn dump_state(&self, path: &std::path::Path) -> anyhow::Result<()> {
         let parent = path
             .parent()
@@ -147,6 +160,24 @@ impl Worker {
         Ok(())
     }
 
+    pub(crate) async fn eject_pcie_device(
+        &self,
+        port_name: String,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::EjectPcieDevice, (port_name, timeout))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn force_remove_pcie_device(&self, port_name: String) -> anyhow::Result<()> {
+        self.rpc
+            .call_failable(VmRpc::ForceRemovePcieDevice, port_name)
+            .await?;
+        Ok(())
+    }
+
     pub(crate) async fn add_vpci_device(
         &self,
         instance_id: guid::Guid,
@@ -169,6 +200,14 @@ impl Worker {
         let mut inspection = inspect::inspect(path, &self.handle);
         inspection.resolve().await;
         inspection.results()
+    }
+
+    pub(crate) async fn inspect_update(
+        &self,
+        path: &str,
+        value: &str,
+    ) -> anyhow::Result<inspect::Value> {
+        Ok(inspect::update(path, value, &self.handle).await?)
     }
 
     pub(crate) async fn shutdown(mut self) -> anyhow::Result<()> {

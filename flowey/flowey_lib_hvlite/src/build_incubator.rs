@@ -3,7 +3,8 @@
 
 //! Build the `incubator` binary
 
-use crate::common::{CommonArch, CommonTriple};
+use crate::common::CommonArch;
+use crate::common::CommonTriple;
 use crate::run_cargo_build::BuildProfile;
 use flowey::node::prelude::*;
 

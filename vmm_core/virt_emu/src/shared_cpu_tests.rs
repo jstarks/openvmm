@@ -1,14 +1,25 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::shared_mmu_tests::{bytes, config, fixture};
-use super::test_support::{EventFixture, RunDecoded, long64_system, run_fixture};
-use std::sync::{Arc, Barrier};
+use super::shared_mmu_tests::bytes;
+use super::shared_mmu_tests::config;
+use super::shared_mmu_tests::fixture;
+use super::test_support::EventFixture;
+use super::test_support::RunDecoded;
+use super::test_support::long64_system;
+use super::test_support::run_fixture;
+use std::sync::Arc;
+use std::sync::Barrier;
 use std::thread;
 use test_with_tracing::test;
-use x86_system::execute::{BatchStop, Machine};
-use x86_system::reference::{ReferenceCpu, ReferenceMachine, ReferenceMmu};
-use x86_system::{CpuState, State, Tables};
+use x86_system::CpuState;
+use x86_system::State;
+use x86_system::Tables;
+use x86_system::execute::BatchStop;
+use x86_system::execute::Machine;
+use x86_system::reference::ReferenceCpu;
+use x86_system::reference::ReferenceMachine;
+use x86_system::reference::ReferenceMmu;
 
 fn machine(initial: State, cr2: u64) -> Machine {
     Machine::new(CpuState {

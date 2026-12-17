@@ -24,10 +24,10 @@ required-features = ["perf"]
 
 [dependencies]
 async-trait.workspace = true
-guestmem.workspace = true
+guestmem = { workspace = true, features = ["write-observation"] }
 guid.workspace = true
 memory_range.workspace = true
-virt.workspace = true
+virt = { workspace = true, features = ["write-observation"] }
 x86_system.workspace = true
 strudel.workspace = true
 tracelimit.workspace = true

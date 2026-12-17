@@ -19,6 +19,7 @@ use std::fs::File;
 use tpm_resources::TpmVersion;
 use vm_resource::Resource;
 use vm_resource::kind::PciDeviceHandleKind;
+use vm_resource::kind::RamControlHandleKind;
 use vm_resource::kind::VirtioDeviceHandle;
 use vm_resource::kind::VmbusDeviceHandleKind;
 use vmgs_resources::VmgsResource;
@@ -301,7 +302,7 @@ pub struct PciePortConfig {
     /// error. Honored for both root-complex root ports and switch downstream
     /// ports.
     pub devfn: Option<u8>,
-    /// Enables PCIe hotplug capabilities for this port.
+    /// Advertises native PCIe slot hotplug capability.
     pub hotplug: bool,
     /// Optional ACS capability bitmask to expose on this port.
     pub acs_capabilities_supported: Option<u16>,
@@ -312,6 +313,10 @@ pub struct PciePortConfig {
     pub cxl: bool,
     /// Enables PASID support for functions downstream of this port.
     pub pasid: bool,
+    /// Routes hotplug through ACPI even if the port advertises native PCIe
+    /// hotplug capability. Only root ports can use ACPI hotplug, and each
+    /// configured port needs a dedicated platform interrupt.
+    pub acpi_hotplug: bool,
 }
 
 #[derive(Debug, MeshPayload)]
@@ -493,6 +498,17 @@ pub enum ArchTopologyConfig {
     Aarch64(Aarch64TopologyConfig),
 }
 
+/// An OpenVMM dynamic RAM window declared before guest address placement.
+#[derive(MeshPayload)]
+pub struct NumaRamControlHandle {
+    /// Guest NUMA node index in [`NumaTopology::nodes`].
+    pub vnode: u32,
+}
+
+impl vm_resource::ResourceId<RamControlHandleKind> for NumaRamControlHandle {
+    const ID: &'static str = "numa-ram";
+}
+
 /// Per-node memory allocation configuration.
 #[derive(Debug, Clone, Copy, MeshPayload)]
 pub struct MemoryConfig {
@@ -505,6 +521,8 @@ pub struct MemoryConfig {
     /// Host physical NUMA node to bind this allocation to (Linux:
     /// `mbind(MPOL_BIND)`). `None` means OS default placement.
     pub host_numa_node: Option<u32>,
+    /// Maximum total RAM for this node. None keeps its startup size fixed.
+    pub max_mem_size: Option<u64>,
 }
 
 /// Virtual NUMA topology for the VM.

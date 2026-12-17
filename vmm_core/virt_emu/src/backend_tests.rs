@@ -1,32 +1,50 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::backend::{EmuHypervisor, EmuPartition, EmuProcessorBinder, long_mode_registers};
+use super::backend::EmuHypervisor;
+use super::backend::EmuPartition;
+use super::backend::EmuProcessorBinder;
+use super::backend::long_mode_registers;
 use super::shared_event_tests::fixture;
 use crate::mapped_test_memory::MappedTestMemory;
-use futures::task::{ArcWake, AtomicWaker, waker};
+use futures::task::ArcWake;
+use futures::task::AtomicWaker;
+use futures::task::waker;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use memory_range::MemoryRange;
-use pal_async::{DefaultDriver, async_test};
+use pal_async::DefaultDriver;
+use pal_async::async_test;
 use parking_lot::Mutex;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::task::Context;
+use std::task::Poll;
 use test_with_tracing::test;
+use virt::BindProcessor;
+use virt::Hypervisor;
+use virt::Partition;
+use virt::PartitionConfig;
+use virt::Processor;
+use virt::ProtoPartition;
+use virt::ProtoPartitionConfig;
+use virt::ProtoPartitionIsolation;
+use virt::StopVpSource;
+use virt::VpHaltReason;
+use virt::VpIndex;
+use virt::X86Partition;
 use virt::io::CpuIo;
 use virt::vp::AccessVpState;
-use virt::{
-    BindProcessor, Hypervisor, Partition, PartitionConfig, Processor, ProtoPartition,
-    ProtoPartitionConfig, ProtoPartitionIsolation, StopVpSource, VpHaltReason, VpIndex,
-    X86Partition,
-};
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::TopologyBuilder;
 use vm_topology::processor::x86::X2ApicState;
-use vmcore::vmtime::{VmTime, VmTimeKeeper};
+use vmcore::vmtime::VmTime;
+use vmcore::vmtime::VmTimeKeeper;
 
 const CODE: u64 = 0x10000;
 const DEVICE: u64 = 0x20000;

@@ -9,7 +9,6 @@ use test_with_tracing::test;
 struct Memory {
     partition: PartitionMemory,
     backing: SparseMapping,
-    watches: WriteWatch,
 }
 
 fn fixture(start: u64, size: usize, committed: usize) -> Memory {
@@ -19,11 +18,7 @@ fn fixture(start: u64, size: usize, committed: usize) -> Memory {
     let partition = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
     // SAFETY: the owned reservation outlives all leases and mappings.
     unsafe { partition.map_range(backing.as_ptr().cast(), size, start, true, true) }.unwrap();
-    Memory {
-        partition,
-        backing,
-        watches,
-    }
+    Memory { partition, backing }
 }
 
 #[test]
@@ -66,9 +61,8 @@ fn cpu_watch_downgrades_vtlb_fill_not_backing_permissions() {
         let ram = lease.ram();
         assert!(!ram.direct_page(p).unwrap().writable());
         assert!(ram.direct_page(p + 1).unwrap().writable());
-        // The DMA registration gate is already held. A CPU writer must not
-        // enter it, even when it is precisely the writer revoking the token.
-        m.watches.tracker().synchronize(|| {
+        // CPU revocation must not wait for the external writer's RCU scope.
+        guestmem::cached::with_access(|_| {
             ram.write(start + 23, [9]).unwrap();
             assert!(token.is_valid());
             assert_eq!(

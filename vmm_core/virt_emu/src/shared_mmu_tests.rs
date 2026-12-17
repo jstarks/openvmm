@@ -4,12 +4,20 @@
 use crate::mapped_test_memory::MappedTestMemory;
 use crate::native_memory::PartitionMemory;
 use guestmem::GuestMemory;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+use std::sync::Barrier;
 use std::thread;
 use test_with_tracing::test;
 use x86_system::memory::physical::PhysicalRam;
-use x86_system::mmu::translate::{Progress, Request, RunError, Translator};
-use x86_system::mmu::{Access, Config, MmuResult, ReferenceMmu, Report};
+use x86_system::mmu::Access;
+use x86_system::mmu::Config;
+use x86_system::mmu::MmuResult;
+use x86_system::mmu::ReferenceMmu;
+use x86_system::mmu::Report;
+use x86_system::mmu::translate::Progress;
+use x86_system::mmu::translate::Request;
+use x86_system::mmu::translate::RunError;
+use x86_system::mmu::translate::Translator;
 
 const SIZE: usize = 0x8000;
 

@@ -4,6 +4,7 @@
 //! OpenVMM's memory manager.
 
 mod device_memory;
+pub(crate) mod dynamic_ram;
 
 pub use device_memory::DeviceMemoryMapper;
 
@@ -22,6 +23,7 @@ use crate::partition_mapper::PartitionMapper;
 use crate::region_manager::MapParams;
 use crate::region_manager::RegionHandle;
 use crate::region_manager::RegionManager;
+use crate::write_observation::WriteObservation;
 use guestmem::GuestMemory;
 use hvdef::Vtl;
 use inspect::Inspect;
@@ -63,6 +65,8 @@ pub struct GuestMemoryManager {
     /// enabling on-demand fault resolution via [`VaMapper`]. Recorded here for
     /// lazy-commit gating.
     supports_memory_fault_resolution: bool,
+    #[inspect(skip)]
+    dynamic_ram: Option<dynamic_ram::DynamicRamClient>,
 }
 
 /// A single RAM backing allocation — one memfd or anonymous region.
@@ -81,6 +85,8 @@ struct RamBacking {
     transparent_hugepages: bool,
     /// Host NUMA node for this backing. `None` means OS default placement.
     host_numa_node: Option<u32>,
+    /// Explicit Linux hugetlb page size, independent of reclaim.
+    hugetlb_page_size: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -109,6 +115,9 @@ pub enum MemoryBuildError {
     /// The configuration cannot provide complete local write observation.
     #[error(transparent)]
     WriteObservation(#[from] MemoryObservationError),
+    /// Unsupported dynamic RAM geometry or backing policy.
+    #[error("invalid dynamic RAM configuration")]
+    DynamicRam(#[source] anyhow::Error),
     /// RAM too large.
     #[error("ram size {0} is too large")]
     RamTooLarge(MemorySize),
@@ -127,6 +136,20 @@ pub enum MemoryBuildError {
         /// Number of hugepages required.
         page_count: usize,
         /// The allocation error.
+        #[source]
+        error: io::Error,
+    },
+    /// Couldn't establish the policy for a Linux hugetlb allocation.
+    #[cfg(target_os = "linux")]
+    #[error(
+        "failed to prepare hugetlb allocation for RAM range {range} on host NUMA node {node:?}"
+    )]
+    HugepageAllocationSetup {
+        /// The guest range being allocated.
+        range: MemoryRange,
+        /// Requested host NUMA node, if any.
+        node: Option<u32>,
+        /// The setup error.
         #[source]
         error: io::Error,
     },
@@ -216,11 +239,7 @@ pub enum MemoryBuildError {
 
 const DEFAULT_HUGEPAGE_SIZE: u64 = 2 * 1024 * 1024;
 
-/// A request to allocate one RAM backing region (one memfd or anonymous
-/// allocation). For non-NUMA VMs, a single request covers all RAM. For
-/// NUMA VMs, one request per node with memory.
-///
-/// Construct via [`RamBackingRequest::new`].
+/// A request for one RAM backing covering one or more GPA ranges.
 #[derive(Debug)]
 pub struct RamBackingRequest {
     ranges: Vec<MemoryRange>,
@@ -384,6 +403,93 @@ fn validate_hugepage_ram_alignment(
     Ok(())
 }
 
+fn allocate_large_page_backing(
+    req: &RamBackingRequest,
+    size: usize,
+    name: &str,
+    reclaim: Option<&dynamic_ram::DynamicRam>,
+) -> Result<Mappable, MemoryBuildError> {
+    let page_size = validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
+    validate_hugepage_ram_alignment(size as u64, &req.ranges, page_size as u64)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use sparse_mmap::HugepageAllocationError;
+
+        let file = sparse_mmap::alloc_shared_memory_hugetlb_sparse(size, name, Some(page_size))
+            .map_err(MemoryBuildError::AllocationFailed)?;
+        let mut file_offset = 0;
+        for &range in &req.ranges {
+            let state = reclaim.map(|reclaim| reclaim.initial_state(range));
+            let runs = state
+                .iter()
+                .flat_map(|state| state.runs(range))
+                .chain(state.is_none().then_some((range, true)));
+            for (run, plugged) in runs {
+                let offset = file_offset + (run.start() - range.start());
+                if !offset.is_multiple_of(page_size as u64)
+                    || !run.len().is_multiple_of(page_size as u64)
+                {
+                    return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                        "initial plug state splits a hugepage at {run}"
+                    )));
+                }
+                if !plugged {
+                    continue;
+                }
+                sparse_mmap::allocate_shared_memory_hugetlb_range(
+                    &file,
+                    offset,
+                    run.len(),
+                    req.host_numa_node,
+                )
+                .map_err(|error| match error {
+                    HugepageAllocationError::Allocation(error) => {
+                        MemoryBuildError::HugepageAllocationFailed {
+                            size: MemorySize(run.len()),
+                            hugepage_size: MemorySize(page_size as u64),
+                            page_count: run.len() as usize / page_size,
+                            error,
+                        }
+                    }
+                    HugepageAllocationError::Setup(error) => {
+                        MemoryBuildError::HugepageAllocationSetup {
+                            range: run,
+                            node: req.host_numa_node,
+                            error,
+                        }
+                    }
+                })?;
+            }
+            file_offset += range.len();
+        }
+        Ok(file.into())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = reclaim;
+        // TODO: When mapping this SEC_LARGE_PAGES section into the guest VA,
+        // use MEM_LARGE_PAGES so the view itself uses large pages. Released
+        // versions of Windows do not support combining MEM_LARGE_PAGES with
+        // the placeholder reservations that sparse_mmap relies on, so the
+        // mapping omits the flag for now.
+        sparse_mmap::alloc_shared_memory_large_pages(
+            size,
+            name,
+            Some(page_size),
+            req.host_numa_node,
+        )
+        .map(Mappable::from)
+        .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
+            size: MemorySize(size as u64),
+            hugepage_size: MemorySize(page_size as u64),
+            page_count: size / page_size,
+            error,
+        })
+    }
+}
+
 /// A builder for [`GuestMemoryManager`].
 pub struct GuestMemoryBuilder {
     vtl0_alias_map: Option<u64>,
@@ -392,7 +498,8 @@ pub struct GuestMemoryBuilder {
     supports_memory_fault_resolution: bool,
     backing_requests: Vec<RamBackingRequest>,
     supports_locking: bool,
-    write_tracker: Option<guestmem::WriteTracker>,
+    observation: WriteObservation,
+    reclaim: Option<dynamic_ram::DynamicRam>,
 }
 
 impl GuestMemoryBuilder {
@@ -405,7 +512,8 @@ impl GuestMemoryBuilder {
             supports_memory_fault_resolution: false,
             backing_requests: Vec::new(),
             supports_locking: true,
-            write_tracker: None,
+            observation: WriteObservation::default(),
+            reclaim: None,
         }
     }
 
@@ -450,7 +558,7 @@ impl GuestMemoryBuilder {
         self
     }
 
-    /// Observes writes through every guest-memory view of this backing.
+    /// Enables registered-page observation through every guest-memory view.
     ///
     /// Observation is local-only and eager: the original cached mapper must
     /// remain alive. Clones and subranges preserve canonical GPA observation;
@@ -459,8 +567,9 @@ impl GuestMemoryBuilder {
     /// backing export, raw guest-memory access and page locking are disabled.
     /// Mesh clients retain this restriction, not the callback: a client in
     /// another process fails instead of creating an unobserved mapper.
+    #[cfg(feature = "write-observation")]
     pub fn write_tracker(mut self, tracker: Option<guestmem::WriteTracker>) -> Self {
-        self.write_tracker = tracker;
+        self.observation = WriteObservation::new(tracker);
         self
     }
 
@@ -477,6 +586,19 @@ impl GuestMemoryBuilder {
         self
     }
 
+    /// Enables Linux reclaim across all ordinary RAM. The granule must be a
+    /// power of two at least as large as a host page. Each backing extent's
+    /// guest-physical base and length must be multiples of the granule.
+    /// All RAM starts plugged except `initially_unplugged`; these ranges need
+    /// not follow backing boundaries and do not limit what may be unplugged later.
+    pub fn ram_reclaim(mut self, plug_granule: u64, initially_unplugged: Vec<MemoryRange>) -> Self {
+        self.reclaim = Some(dynamic_ram::DynamicRam::new(
+            plug_granule,
+            initially_unplugged,
+        ));
+        self
+    }
+
     /// Builds the memory backing, allocating one memfd or anonymous region
     /// per backing request.
     ///
@@ -486,7 +608,7 @@ impl GuestMemoryBuilder {
     pub async fn build(self, max_addr: u64) -> Result<GuestMemoryManager, MemoryBuildError> {
         let backing_requests = self.backing_requests;
 
-        if self.write_tracker.is_some() {
+        if self.observation.is_observed() {
             if self.vtl0_alias_map.is_some() {
                 return Err(MemoryObservationError::AliasMap.into());
             }
@@ -499,6 +621,27 @@ impl GuestMemoryBuilder {
             {
                 return Err(MemoryObservationError::ExistingBacking.into());
             }
+        }
+        let mut reclaim = self.reclaim;
+        if let Some(reclaim) = &mut reclaim {
+            if !cfg!(target_os = "linux")
+                || self.vtl0_alias_map.is_some()
+                || self.pin_mappings
+                || backing_requests
+                    .iter()
+                    .any(|r| r.prefetch || r.existing_mappable.is_some())
+            {
+                return Err(MemoryBuildError::DynamicRam(anyhow::anyhow!(
+                    "RAM reclaim is VM-wide and requires Linux RAM on every node, without prefetch, aliases, permanent pins or existing backing"
+                )));
+            }
+            let ranges = backing_requests
+                .iter()
+                .flat_map(|r| r.ranges.iter().copied())
+                .collect();
+            reclaim
+                .validate(ranges, max_addr)
+                .map_err(MemoryBuildError::DynamicRam)?;
         }
 
         // Validate per-request constraints.
@@ -570,7 +713,8 @@ impl GuestMemoryBuilder {
         let mut backings = Vec::with_capacity(num_backings);
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
-
+            let hugetlb_page_size = (cfg!(target_os = "linux") && req.hugepages)
+                .then(|| req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE));
             if req.private_memory {
                 backings.push(RamBacking {
                     mappable: None,
@@ -579,6 +723,7 @@ impl GuestMemoryBuilder {
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
+                    hugetlb_page_size: None,
                 });
                 continue;
             }
@@ -596,29 +741,7 @@ impl GuestMemoryBuilder {
                     format!("guest-ram-{i}")
                 };
                 if req.hugepages {
-                    let hugepage_size =
-                        validate_hugepage_size(req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE))?;
-                    validate_hugepage_ram_alignment(size, &req.ranges, hugepage_size as u64)?;
-                    // TODO: on Windows, when this large-page (SEC_LARGE_PAGES)
-                    // section is later mapped into the guest VA, we should
-                    // really map it with MEM_LARGE_PAGES so the view itself
-                    // uses large pages. Released versions of Windows don't
-                    // support MEM_LARGE_PAGES together with the placeholder
-                    // reservations that sparse_mmap relies on, so we leave it
-                    // out for now.
-                    sparse_mmap::alloc_shared_memory_hugetlb(
-                        backing_size,
-                        &name,
-                        Some(hugepage_size),
-                        req.host_numa_node,
-                    )
-                    .map_err(|error| MemoryBuildError::HugepageAllocationFailed {
-                        size: MemorySize(size),
-                        hugepage_size: MemorySize(hugepage_size as u64),
-                        page_count: backing_size / hugepage_size,
-                        error,
-                    })?
-                    .into()
+                    allocate_large_page_backing(&req, backing_size, &name, reclaim.as_ref())?
                 } else {
                     sparse_mmap::alloc_shared_memory(backing_size, &name)
                         .map_err(MemoryBuildError::AllocationFailed)?
@@ -642,6 +765,7 @@ impl GuestMemoryBuilder {
                 // backings are already huge, so suppress THP there.
                 transparent_hugepages: req.transparent_hugepages && !req.hugepages,
                 host_numa_node: req.host_numa_node,
+                hugetlb_page_size,
             });
         }
 
@@ -664,26 +788,27 @@ impl GuestMemoryBuilder {
         let config = MappingManagerConfig {
             supports_memory_fault_resolution: self.supports_memory_fault_resolution,
             supports_locking: self.supports_locking,
+            supports_reclaim: reclaim.is_some(),
         };
-        let (mapping_manager, va_mapper) = match self.write_tracker {
-            Some(tracker) => {
-                MappingManager::new_with_write_tracker(
-                    &spawner,
-                    max_addr,
-                    max_hugepage_size,
-                    config,
-                    Some(tracker),
-                )
-                .await
-            }
-            None => MappingManager::new(&spawner, max_addr, max_hugepage_size, config).await,
-        }
+        let (mapping_manager, va_mapper) = MappingManager::new(
+            &spawner,
+            max_addr,
+            max_hugepage_size,
+            config,
+            self.observation,
+        )
+        .await
         .map_err(MemoryBuildError::VaMapper)?;
 
-        let region_manager = RegionManager::new(&spawner, mapping_manager.client().clone());
+        let plug_granule = reclaim.as_ref().map(|ram| ram.granule);
+        let region_manager =
+            RegionManager::new(&spawner, mapping_manager.client().clone(), reclaim);
 
         // Build RAM regions from each backing's ranges.
         let mut ram_regions = Vec::new();
+        let dynamic_ram = plug_granule.map(|granule| {
+            dynamic_ram::DynamicRamClient::new(granule, region_manager.client().clone())
+        });
         for backing in &backings {
             let mut file_offset = 0u64;
             for range in &backing.ranges {
@@ -725,18 +850,29 @@ impl GuestMemoryBuilder {
                     // region-driven DMA machinery (mapped by host VA). Without
                     // this, an assigned device DMAing to private RAM would take
                     // IOMMU faults (silent DMA failure).
-                    let backing_kind = match (&backing.mappable, backing.file_mapping_mode) {
-                        (Some(mappable), FileMappingMode::Shared) => MappingBacking::File {
+                    let backing_kind = match (
+                        &backing.mappable,
+                        backing.file_mapping_mode,
+                        backing.hugetlb_page_size,
+                    ) {
+                        (Some(mappable), FileMappingMode::Shared, Some(page_size)) => {
+                            MappingBacking::Hugetlb {
+                                mappable: mappable.clone(),
+                                file_offset,
+                                page_size,
+                            }
+                        }
+                        (Some(mappable), FileMappingMode::Shared, None) => MappingBacking::File {
                             mappable: mappable.clone(),
                             file_offset,
                         },
-                        (Some(mappable), FileMappingMode::CopyOnWrite) => {
+                        (Some(mappable), FileMappingMode::CopyOnWrite, _) => {
                             MappingBacking::CopyOnWriteFile {
                                 mappable: mappable.clone(),
                                 file_offset,
                             }
                         }
-                        (None, _) => MappingBacking::Private,
+                        (None, _, _) => MappingBacking::Private,
                     };
                     region
                         .add_mapping(
@@ -786,6 +922,7 @@ impl GuestMemoryBuilder {
             vtl0_alias_map_offset,
             pin_mappings: self.pin_mappings,
             supports_memory_fault_resolution: self.supports_memory_fault_resolution,
+            dynamic_ram,
         };
         Ok(gm)
     }
@@ -837,6 +974,23 @@ const RAM_PRIORITY: u8 = 255;
 const DEVICE_PRIORITY: u8 = 0;
 
 impl GuestMemoryManager {
+    /// Range-based RAM control, if reclaim was enabled for this VM.
+    pub fn dynamic_ram(&self) -> Option<&dynamic_ram::DynamicRamClient> {
+        self.dynamic_ram.as_ref()
+    }
+
+    /// Restores RAM to its initial plug state after devices have stopped.
+    /// Boot RAM that remained plugged keeps its contents.
+    ///
+    /// If an extent is busy it remains unchanged. Earlier extents may already
+    /// have been restored.
+    pub async fn reset_dynamic_ram(&self) -> Result<(), dynamic_ram::RamError> {
+        if let Some(control) = &self.dynamic_ram {
+            control.reset().await?;
+        }
+        Ok(())
+    }
+
     /// Returns an object to access guest memory.
     pub fn client(&self) -> GuestMemoryClient {
         GuestMemoryClient {
@@ -891,16 +1045,18 @@ impl GuestMemoryManager {
     /// should be managing a given memory backing at a time, though, or the
     /// guest may see unpredictable results.
     ///
-    /// Returns `None` unless there is exactly one backing and it is a shared
-    /// file backing. This currently means multi-backing, private-memory, and
-    /// copy-on-write configurations cannot be restarted. Observed backing is
-    /// never exported, since the handle would allow unobserved writes.
+    /// Requires exactly one shared file backing with reclaim and observation
+    /// disabled. An exported file cannot express RAM plug state, participate
+    /// in withdrawal or guarantee write notification.
     pub fn shared_memory_backing(&self) -> Option<SharedMemoryBacking> {
-        if !self.va_mapper.supports_locking() || self.mapping_manager.client().is_observed() {
+        if !self.va_mapper.supports_locking() {
+            return None;
+        }
+        if self.mapping_manager.client().is_observed() {
             return None;
         }
         // Require exactly one backing, and it must be file-backed.
-        if self.guest_ram.len() != 1 {
+        if self.guest_ram.len() != 1 || self.dynamic_ram.is_some() {
             return None;
         }
         // The guest's writes to a copy-on-write backing never reach its file,
@@ -1074,172 +1230,211 @@ impl RamVisibilityControl {
 mod tests {
     use super::*;
     use guestmem::AccessType;
-    use guestmem::MemoryMapper;
-    use guestmem::WriteObserver;
-    use guestmem::WriteTracker;
     use pal_async::async_test;
-    use parking_lot::Mutex;
     use std::error::Error as _;
     use std::io::Read;
     use std::io::Seek;
     use std::io::Write;
-    use std::ops::Range;
     use test_with_tracing::test;
 
-    #[derive(Default)]
-    struct ObservedWrites(Mutex<Vec<Range<u64>>>);
+    #[cfg(feature = "write-observation")]
+    mod observation {
+        use super::*;
+        use guestmem::MemoryMapper;
+        use guestmem::WriteObserver;
+        use guestmem::WriteTracker;
+        use parking_lot::Mutex;
+        use std::ops::Range;
+        use test_with_tracing::test;
 
-    impl WriteObserver for ObservedWrites {
-        fn notify_write(&self, range: Range<u64>) {
-            self.0.lock().push(range);
+        #[derive(Default)]
+        struct ObservedWrites(Mutex<Vec<Range<u64>>>);
+
+        impl WriteObserver for ObservedWrites {
+            fn notify_write(&self, range: Range<u64>) {
+                self.0.lock().push(range);
+            }
         }
-    }
 
-    #[async_test]
-    async fn test_observed_views_and_mapping_changes() {
-        let page = SparseMapping::page_size() as u64;
-        let range = MemoryRange::new(0..4 * page);
-        let observer = Arc::new(ObservedWrites::default());
-        let tracker = WriteTracker::new(observer.clone());
-        let mgr = GuestMemoryBuilder::new()
-            .write_tracker(Some(tracker))
-            .add_backing(RamBackingRequest::new(vec![range]))
-            .build(range.end())
-            .await
-            .unwrap();
-
-        // The initial mapping is observed before the first GuestMemory exists.
-        assert_eq!(*observer.0.lock(), [Range::from(range)]);
-        observer.0.lock().clear();
-        let first = mgr.client().guest_memory().await.unwrap();
-        let client: GuestMemoryClient =
-            mesh::payload::SerializedMessage::from_message(mgr.client())
-                .into_message()
+        #[async_test]
+        async fn test_observed_views_and_mapping_changes() {
+            let page = SparseMapping::page_size() as u64;
+            let range = MemoryRange::new(0..4 * page);
+            let observer = Arc::new(ObservedWrites::default());
+            let tracker = WriteTracker::new(observer.clone());
+            let _registration = tracker
+                .register(Range::from(range), |registration| registration)
                 .unwrap();
-        let second = client.guest_memory().await.unwrap();
-        let nested = second
-            .clone()
-            .subrange(page, 2 * page, true)
-            .unwrap()
-            .subrange(8, 16, true)
-            .unwrap();
-        for view in [&first, &second, &nested] {
-            assert!(!view.supports_kernel_lock());
-            assert!(!view.supports_user_lock());
-            assert!(view.lock_kernel_gpns(AccessType::Write, &[0]).is_err());
-            assert!(view.lock_user_gpns(AccessType::Write, &[0]).is_err());
-            assert!(view.full_mapping().is_none());
-            assert!(view.sharing().is_none());
+            let mgr = GuestMemoryBuilder::new()
+                .write_tracker(Some(tracker))
+                .add_backing(RamBackingRequest::new(vec![range]))
+                .build(range.end())
+                .await
+                .unwrap();
+
+            // The initial mapping is observed before the first GuestMemory exists.
+            assert_eq!(*observer.0.lock(), [Range::from(range)]);
+            observer.0.lock().clear();
+            let first = mgr.client().guest_memory().await.unwrap();
+            let client: GuestMemoryClient =
+                mesh::payload::SerializedMessage::from_message(mgr.client())
+                    .into_message()
+                    .unwrap();
+            let second = client.guest_memory().await.unwrap();
+            let nested = second
+                .clone()
+                .subrange(page, 2 * page, true)
+                .unwrap()
+                .subrange(8, 16, true)
+                .unwrap();
+            for view in [&first, &second, &nested] {
+                assert!(!view.supports_kernel_lock());
+                assert!(!view.supports_user_lock());
+                assert!(view.lock_kernel_gpns(AccessType::Write, &[0]).is_err());
+                assert!(view.lock_user_gpns(AccessType::Write, &[0]).is_err());
+                assert!(view.full_mapping().is_none());
+                assert!(view.sharing().is_none());
+            }
+            assert!(mgr.shared_memory_backing().is_none());
+            assert!(
+                mgr.device_memory_mapper()
+                    .new_region(page as usize, "test".into())
+                    .is_err()
+            );
+
+            first.write_at(4, &[1, 2]).unwrap();
+            second.write_at(6, &[3]).unwrap();
+            nested.write_at(2, &[4, 5]).unwrap();
+            let mut bytes = [0; 2];
+            first.read_at(page + 10, &mut bytes).unwrap();
+            assert_eq!(bytes, [4, 5]);
+            assert_eq!(*observer.0.lock(), [4..6, 6..7, page + 10..page + 12]);
+            observer.0.lock().clear();
+
+            let control = mgr.ram_visibility_control();
+            control
+                .set_ram_visibility(range, RamVisibility::Unmapped)
+                .await
+                .unwrap();
+            assert_eq!(*observer.0.lock(), [Range::from(range)]);
+            assert!(first.read_at(4, &mut bytes).is_err());
+            observer.0.lock().clear();
+            control
+                .set_ram_visibility(range, RamVisibility::ReadWrite)
+                .await
+                .unwrap();
+            assert_eq!(*observer.0.lock(), [Range::from(range)]);
+            first.read_at(4, &mut bytes).unwrap();
+            assert_eq!(bytes, [1, 2]);
         }
-        assert!(mgr.shared_memory_backing().is_none());
-        assert!(
-            mgr.device_memory_mapper()
-                .new_region(page as usize, "test".into())
-                .is_err()
-        );
 
-        first.write_at(4, &[1, 2]).unwrap();
-        second.write_at(6, &[3]).unwrap();
-        nested.write_at(2, &[4, 5]).unwrap();
-        let mut bytes = [0; 2];
-        first.read_at(page + 10, &mut bytes).unwrap();
-        assert_eq!(bytes, [4, 5]);
-        assert_eq!(*observer.0.lock(), [4..6, 6..7, page + 10..page + 12]);
-        observer.0.lock().clear();
+        #[async_test]
+        async fn test_observed_client_writes_do_not_wait_for_registration() {
+            use std::sync::mpsc;
+            use std::time::Duration;
 
-        let control = mgr.ram_visibility_control();
-        control
-            .set_ram_visibility(range, RamVisibility::Unmapped)
-            .await
-            .unwrap();
-        assert_eq!(*observer.0.lock(), [Range::from(range)]);
-        assert!(first.read_at(4, &mut bytes).is_err());
-        observer.0.lock().clear();
-        control
-            .set_ram_visibility(range, RamVisibility::ReadWrite)
-            .await
-            .unwrap();
-        assert_eq!(*observer.0.lock(), [Range::from(range)]);
-        first.read_at(4, &mut bytes).unwrap();
-        assert_eq!(bytes, [1, 2]);
-    }
-
-    #[async_test]
-    async fn test_observed_client_views_share_registration_gate() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let page = SparseMapping::page_size() as u64;
-        let observer = Arc::new(ObservedWrites::default());
-        let tracker = WriteTracker::new(observer.clone());
-        let mgr = GuestMemoryBuilder::new()
-            .write_tracker(Some(tracker.clone()))
-            .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
-            .build(page)
-            .await
-            .unwrap();
-        let first = mgr.client().guest_memory().await.unwrap();
-        let second = mgr.client().guest_memory().await.unwrap();
-        observer.0.lock().clear();
-        let (started_send, started_recv) = mpsc::channel();
-        let (done_send, done_recv) = mpsc::channel();
-        let writer = tracker.synchronize(|| {
-            let writer = std::thread::spawn(move || {
-                started_send.send(()).unwrap();
-                second.write_at(0, &[42]).unwrap();
-                done_send.send(()).unwrap();
-            });
-            started_recv.recv().unwrap();
-            assert!(matches!(
-                done_recv.recv_timeout(Duration::from_millis(100)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ));
-            first.read_at(0, &mut [0]).unwrap();
-            assert!(observer.0.lock().is_empty());
-            writer
-        });
-        done_recv.recv_timeout(Duration::from_secs(5)).unwrap();
-        writer.join().unwrap();
-        assert_eq!(*observer.0.lock(), [0..1]);
-    }
-
-    #[async_test]
-    async fn test_observed_builder_rejects_untracked_modes() {
-        let tracker = WriteTracker::new(Arc::new(ObservedWrites::default()));
-        for (alias, faults, expected) in [(true, false, "alias"), (false, true, "fault")] {
-            let error = GuestMemoryBuilder::new()
+            let page = SparseMapping::page_size() as u64;
+            let observer = Arc::new(ObservedWrites::default());
+            let tracker = WriteTracker::new(observer.clone());
+            let mgr = GuestMemoryBuilder::new()
                 .write_tracker(Some(tracker.clone()))
-                .vtl0_alias_map(alias.then_some(0x10000))
-                .supports_memory_fault_resolution(faults)
-                .build(0x1000)
+                .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
+                .build(page)
+                .await
+                .unwrap();
+            let first = mgr.client().guest_memory().await.unwrap();
+            let second = mgr.client().guest_memory().await.unwrap();
+            observer.0.lock().clear();
+            let (done_send, done_recv) = mpsc::channel();
+            let (_registration, writer, wrote_during_publication) = tracker
+                .register(0..page, |registration| {
+                    let writer = std::thread::spawn(move || {
+                        second.write_at(0, &[42]).unwrap();
+                        done_send.send(()).unwrap();
+                    });
+                    let completed = done_recv.recv_timeout(Duration::from_secs(5)).is_ok();
+                    (registration, writer, completed)
+                })
+                .unwrap();
+            writer.join().unwrap();
+            assert!(wrote_during_publication);
+            assert_eq!(first.read_plain::<u8>(0).unwrap(), 42);
+            assert_eq!(*observer.0.lock(), [0..1]);
+        }
+
+        #[async_test]
+        async fn test_observed_builder_validates_full_translated_reservation() {
+            let page = SparseMapping::page_size() as u64;
+            for (len, offset) in [(page, u64::MAX - page + 1), (2 * page, u64::MAX - page)] {
+                let tracker = WriteTracker::new(Arc::new(ObservedWrites::default()))
+                    .with_offset(offset)
+                    .unwrap();
+                let error = GuestMemoryBuilder::new()
+                    .write_tracker(Some(tracker))
+                    .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
+                    .build(len)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    error,
+                    MemoryBuildError::VaMapper(VaMapperError::WriteObservation(
+                        MemoryObservationError::AddressOverflow
+                    ))
+                ));
+            }
+
+            let tracker = WriteTracker::new(Arc::new(ObservedWrites::default()))
+                .with_offset(u64::MAX - 2 * page)
+                .unwrap();
+            let manager = GuestMemoryBuilder::new()
+                .write_tracker(Some(tracker))
+                .add_backing(RamBackingRequest::new(vec![MemoryRange::new(0..page)]))
+                .build(2 * page)
+                .await
+                .unwrap();
+            let memory = manager.client().guest_memory().await.unwrap();
+            memory.write_plain(0, &42u8).unwrap();
+            assert_eq!(memory.read_plain::<u8>(0).unwrap(), 42);
+        }
+
+        #[async_test]
+        async fn test_observed_builder_rejects_untracked_modes() {
+            let tracker = WriteTracker::new(Arc::new(ObservedWrites::default()));
+            for (alias, faults, expected) in [(true, false, "alias"), (false, true, "fault")] {
+                let error = GuestMemoryBuilder::new()
+                    .write_tracker(Some(tracker.clone()))
+                    .vtl0_alias_map(alias.then_some(0x10000))
+                    .supports_memory_fault_resolution(faults)
+                    .build(0x1000)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    (&error, expected),
+                    (
+                        MemoryBuildError::WriteObservation(MemoryObservationError::AliasMap),
+                        "alias"
+                    ) | (
+                        MemoryBuildError::WriteObservation(MemoryObservationError::FaultResolution),
+                        "fault"
+                    )
+                ));
+            }
+            let page = SparseMapping::page_size();
+            let mappable = sparse_mmap::alloc_shared_memory(page, "observed-test").unwrap();
+            let error = GuestMemoryBuilder::new()
+                .write_tracker(Some(tracker))
+                .add_backing(
+                    RamBackingRequest::new(vec![MemoryRange::new(0..page as u64)])
+                        .existing_mappable(mappable.into()),
+                )
+                .build(page as u64)
                 .await
                 .unwrap_err();
             assert!(matches!(
-                (&error, expected),
-                (
-                    MemoryBuildError::WriteObservation(MemoryObservationError::AliasMap),
-                    "alias"
-                ) | (
-                    MemoryBuildError::WriteObservation(MemoryObservationError::FaultResolution),
-                    "fault"
-                )
+                error,
+                MemoryBuildError::WriteObservation(MemoryObservationError::ExistingBacking)
             ));
         }
-        let page = SparseMapping::page_size();
-        let mappable = sparse_mmap::alloc_shared_memory(page, "observed-test").unwrap();
-        let error = GuestMemoryBuilder::new()
-            .write_tracker(Some(tracker))
-            .add_backing(
-                RamBackingRequest::new(vec![MemoryRange::new(0..page as u64)])
-                    .existing_mappable(mappable.into()),
-            )
-            .build(page as u64)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            error,
-            MemoryBuildError::WriteObservation(MemoryObservationError::ExistingBacking)
-        ));
     }
 
     /// Build a GuestMemoryManager with the given backing range groups,
@@ -1279,6 +1474,23 @@ mod tests {
             err,
             MemoryBuildError::HugepagesWithExistingBacking
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn reclaim_rejects_prefetch_on_boot_backing() {
+        const BLOCK: u64 = 2 << 20;
+        let boot = MemoryRange::new(0..BLOCK);
+        let window = MemoryRange::new(BLOCK..2 * BLOCK);
+        let error = GuestMemoryBuilder::new()
+            .add_backing(RamBackingRequest::new(vec![boot]).prefetch(true))
+            .add_backing(RamBackingRequest::new(vec![window]))
+            .ram_reclaim(BLOCK, vec![window])
+            .build(window.end())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MemoryBuildError::DynamicRam(ref cause)
+            if cause.to_string().contains("RAM reclaim is VM-wide")));
     }
 
     /// Guest RAM mapped copy-on-write from a file reads the file's contents,

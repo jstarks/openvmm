@@ -1,16 +1,28 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::test_support::{EventFixture, RunDecoded, long64_system, run_fixture};
+use super::test_support::EventFixture;
+use super::test_support::RunDecoded;
+use super::test_support::long64_system;
+use super::test_support::run_fixture;
 use crate::mapped_test_memory::MappedTestMemory;
 use crate::native_memory::PartitionMemory;
 use guestmem::GuestMemory;
 use test_with_tracing::test;
-use x86_system::execute::{Batch, BatchStop, Machine};
+use x86_system::CpuState;
+use x86_system::EventDiagnostic;
+use x86_system::Injection;
+use x86_system::State;
+use x86_system::Tables;
+use x86_system::execute::Batch;
+use x86_system::execute::BatchStop;
+use x86_system::execute::Machine;
 use x86_system::memory::physical::PhysicalRam;
-use x86_system::mmu::translate::{Request, RunError};
-use x86_system::reference::{ReferenceCpu, ReferenceMachine, ReferenceMmu};
-use x86_system::{CpuState, EventDiagnostic, Injection, State, Tables};
+use x86_system::mmu::translate::Request;
+use x86_system::mmu::translate::RunError;
+use x86_system::reference::ReferenceCpu;
+use x86_system::reference::ReferenceMachine;
+use x86_system::reference::ReferenceMmu;
 
 const CODE: u64 = 0x10000;
 const HANDLER: u64 = 0x11000;

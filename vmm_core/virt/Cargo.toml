@@ -6,6 +6,9 @@ name = "virt"
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+write-observation = ["guestmem/write-observation"]
+
 [dependencies]
 aarch64defs.workspace = true
 hvdef.workspace = true

@@ -35,6 +35,14 @@ describes the source definitions.
   Supported keys:
   * `size=<SIZE>` - guest RAM size. Sizes accept `K`, `M`, `G`, and
     `T` suffixes, optionally followed by `B`.
+  * `max=<SIZE>` - maximum **total** RAM, including `size`. Defaults to
+    `    size` (no hotplug device). A larger maximum reserves a
+    [virtio-mem](../../devices/virtio/mem.md) window for the difference and
+    requires an explicit device, such as
+    `--virtio-mem node=0,bus=pcie:mem0` on a declared PCIe port or
+    `--virtio-mem node=0,bus=mmio`. For example, `--memory size=2G,max=8G` boots with
+    2 GiB and reserves capacity to grow by 6 GiB; it does not create a device.
+    With `--numa`, the limit applies to that node only.
   * `shared[=on|off]` - use shared file-backed guest RAM. The default is
     `on`; `off` uses private anonymous memory.
   * `prefetch[=on|off]` - pre-populate guest RAM mappings up front.
@@ -44,7 +52,8 @@ describes the source definitions.
     opt out.
   * `hugepages[=on|off]` - allocate guest RAM from explicit large/huge pages
     (Linux hugetlb pages or a Windows `SEC_LARGE_PAGES` section). Requires
-    shared memory.
+    shared memory. On Linux, fixed RAM is allocated from the hugetlb pool at
+    startup; VM creation fails if the pool cannot satisfy the request.
   * `hugepage_size=<SIZE>` - request a specific large-page size, such
     as `2MB` or `1GB`. Requires `hugepages=on`; defaults to 2 MB. On
     Windows only 2 MB is supported.
@@ -71,9 +80,7 @@ describes the source definitions.
   enlightenments.
 * `--no-hv`: Boots UEFI without exposing Hyper-V enlightenments.
   By default, UEFI exposes the enlightenments. This option requires
-  `--no-vmbus`; x86_64 requires the explicitly selected experimental
-  `--hypervisor strudel` backend. It conflicts with `--hv`,
-  `--vtl2`, `--get`, and `--pcat`.
+  `--no-vmbus` and conflicts with `--hv`, `--vtl2`, `--get`, and `--pcat`.
 * `--no-vmbus`: Disables the VMBus server and all VMBus devices, even when
   `--hv` or `--uefi` is active. The guest boots using only standard PCIe
   devices and virtio transports. Incompatible with `--disk`, `--pcat`,
@@ -234,6 +241,8 @@ describes the source definitions.
   * A fixed VHD1 file with a `.vhd` extension on any supported host
   * A dynamic or differencing VHD1 file with a `.vhd` extension on Windows
   * A VHDX file with a `.vhdx` extension
+  * On Windows, a whole physical disk such as `\\.\PhysicalDriveN`, whose size
+    and sector sizes are queried from the device
 
   On Linux, raw files and block devices use the `disk_blockdevice` backend
   (io_uring-based async I/O) by default. Append `;direct` to the path to
@@ -246,7 +255,9 @@ describes the source definitions.
   guest NUMA node with its own memory backing and optional VP assignment.
 
   Supported keys (in addition to all `--memory` keys except `file`):
-  * `host_numa_node=<N>` - bind memory allocation to host NUMA node N
+  * `host_numa_node=<N>` - bind memory allocation to host NUMA node N. For
+    explicit Linux hugetlb RAM, OpenVMM applies the policy before allocating
+    pages; failure to establish the policy fails the allocation.
   * `vps=<LIST>` - explicit VP indices for this node. Uses bracket syntax
     with comma-separated indices and dash ranges: `vps=[0,1]`,
     `vps=[0-3]`, `vps=[0,1,4-5]`. When omitted, VPs are assigned by
@@ -311,7 +322,9 @@ describes the source definitions.
   You can specify this argument multiple times to create multiple file systems.
 * `--virtio-fs`: Expose a virtio-fs file system. The format is the same as `--virtio-9p`. The
   file system can be mounted in a Linux guest using `mount -t virtiofs tag /mnt/point`.
-  You can specify this argument multiple times to create multiple file systems.
+  You can specify this argument multiple times to create multiple file systems. Append
+  `,num_queues=<count>` to set the number of request queues (default 2), each served
+  by its own worker thread.
 * `--virtio-fs-bus <BUS>`: Select the bus for `--virtio-fs` and
   `--virtio-fs-shmem` devices. Accepted values are `auto`, `mmio`, `pci`,
   `pcie:PORT`, and `vpci`. Defaults to `auto`. A `pcie_port` prefix on either
@@ -564,20 +577,23 @@ PCIe root port. The syntax varies slightly between device types:
 The optional `serial` value accepts 1-20 printable ASCII bytes except commas
 and brackets. If omitted, OpenVMM uses the disk ID or `openvmm-virtio-blk`.
 
-Native virtio-blk concurrency is opt-in. Each disk accepts `num_queues=<COUNT>`
+Each native virtio-blk disk accepts `num_queues=<COUNT>`
 to select 1-256 request queues. When omitted, `--virtio-blk-queues <COUNT>`
 supplies the default (1). `--virtio-blk-io-depth <COUNT>` limits in-flight
 requests per queue (default 64). Additional queues require the guest to negotiate
-`VIRTIO_BLK_F_MQ`; guests without it use queue 0. Queues use the default shared
-executor. These options apply to native `--virtio-blk` disks, not vhost-user
-devices.
+`VIRTIO_BLK_F_MQ`; guests without it use queue 0.
+The standalone VMM uses one dedicated host worker thread per configured queue,
+including the default single-queue configuration. These options apply to
+native `--virtio-blk` disks, not vhost-user devices.
 
-For example, four queues with the same aggregate 64-request limit per disk
-as the default configuration:
+For example, four queues and four dedicated worker threads per disk, with
+the same aggregate 64-request limit per disk as the default configuration:
 
-```sh
+```bash
 --virtio-blk-queues 4 --virtio-blk-io-depth 16
 ```
+
+With six disks this creates twenty-four dedicated worker threads.
 
 Different disks can override the default independently, including selecting
 a single queue:

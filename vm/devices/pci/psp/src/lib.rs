@@ -4,21 +4,36 @@
 //! AMD PSP PCI mailbox transport, independent of the command backend.
 
 use chipset_device::ChipsetDevice;
-use chipset_device::io::{IoError, IoResult};
+use chipset_device::io::IoError;
+use chipset_device::io::IoResult;
 use chipset_device::mmio::MmioIntercept;
-use chipset_device::pci::{ByteEnabledDwordRead, ByteEnabledDwordWrite, PciConfigSpace};
+use chipset_device::pci::ByteEnabledDwordRead;
+use chipset_device::pci::ByteEnabledDwordWrite;
+use chipset_device::pci::PciConfigSpace;
 use chipset_device::poll_device::PollDevice;
 use device_emulators::read_as_u32_chunks;
-use pal_async::timer::{Instant, PolledTimer};
+use pal_async::timer::Instant;
+use pal_async::timer::PolledTimer;
 use pci_core::capabilities::msi_cap::MsiCapability;
-use pci_core::cfg_space_emu::{BarMemoryKind, ConfigSpaceType0Emulator, DeviceBars};
-use pci_core::spec::hwid::{ClassCode, HardwareIds, ProgrammingInterface, Subclass};
-use pci_resources::{ResolvePciDeviceHandleParams, ResolvedPciDevice};
-use std::task::{Context, Waker};
+use pci_core::cfg_space_emu::BarMemoryKind;
+use pci_core::cfg_space_emu::ConfigSpaceType0Emulator;
+use pci_core::cfg_space_emu::DeviceBars;
+use pci_core::cfg_space_emu::Prefetchability;
+use pci_core::spec::hwid::ClassCode;
+use pci_core::spec::hwid::HardwareIds;
+use pci_core::spec::hwid::ProgrammingInterface;
+use pci_core::spec::hwid::Subclass;
+use pci_resources::ResolvePciDeviceHandleParams;
+use pci_resources::ResolvedPciDevice;
+use std::task::Context;
+use std::task::Waker;
 use std::time::Duration;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
-use vmcore::save_restore::{RestoreError, SaveError, SaveRestore, SavedStateNotSupported};
+use vmcore::save_restore::RestoreError;
+use vmcore::save_restore::SaveError;
+use vmcore::save_restore::SaveRestore;
+use vmcore::save_restore::SavedStateNotSupported;
 
 const BAR_SIZE: u64 = 0x20000;
 const RESPONSE: u32 = 1 << 31;
@@ -238,7 +253,12 @@ pub fn new_device(
         },
         vec![Box::new(capability)],
         Vec::new(),
-        DeviceBars::new().bar32(2, BAR_SIZE as u32, BarMemoryKind::Intercept(regs)),
+        DeviceBars::new().bar32(
+            2,
+            BAR_SIZE as u32,
+            Prefetchability::NonPrefetchable,
+            BarMemoryKind::Intercept(regs),
+        ),
     );
     Psp {
         config,

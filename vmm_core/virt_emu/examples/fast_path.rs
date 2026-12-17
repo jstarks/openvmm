@@ -6,9 +6,14 @@
 // xtask-fmt allow-target-arch cpu-intrinsic -- Measures the native x86 WB provider.
 #[cfg(all(guest_arch = "x86_64", target_arch = "x86_64"))]
 mod native {
-    use anyhow::{Context, Result, ensure};
-    use std::fs::{File, OpenOptions};
-    use std::io::{BufRead, BufReader, Write};
+    use anyhow::Context;
+    use anyhow::Result;
+    use anyhow::ensure;
+    use std::fs::File;
+    use std::fs::OpenOptions;
+    use std::io::BufRead;
+    use std::io::BufReader;
+    use std::io::Write;
 
     struct Control {
         command: File,

@@ -6,6 +6,7 @@
 // TODO: continue to remove these hardcoded deps
 use acpi::cedt::Cedt;
 use acpi::dsdt;
+use acpi::ssdt::PcieHotplugSlot;
 use acpi::ssdt::Ssdt;
 use acpi_spec::madt::InterruptPolarity;
 use acpi_spec::madt::InterruptTriggerMode;
@@ -280,23 +281,34 @@ pub struct BuiltPcieAcpiTables {
 pub fn build_pcie_acpi_tables(
     pcie_host_bridges: &[PcieHostBridge],
 ) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
+    build_pcie_acpi_tables_with_hotplug(pcie_host_bridges, &[])
+}
+
+/// Build PCIe SSDT/CEDT payloads with ACPI hotplug slots.
+pub fn build_pcie_acpi_tables_with_hotplug(
+    pcie_host_bridges: &[PcieHostBridge],
+    slots: &[PcieHotplugSlot],
+) -> Result<BuiltPcieAcpiTables, PcieAcpiBuildError> {
     let mut ssdt = Ssdt::new();
     let mut cedt = Cedt::new();
     let mut has_cedt_entries = false;
 
     for bridge in pcie_host_bridges {
-        ssdt.add_pcie(acpi::ssdt::PcieHostBridgeEntry {
-            index: bridge.index,
-            segment: bridge.segment,
-            start_bus: bridge.start_bus,
-            end_bus: bridge.end_bus,
-            ecam_range: bridge.ecam_range,
-            low_mmio: bridge.low_mmio,
-            high_mmio: bridge.high_mmio,
-            cxl: bridge.cxl.is_some(),
-            vnode: bridge.vnode,
-            preserve_boot_config: bridge.preserve_boot_config,
-        });
+        ssdt.add_pcie_with_hotplug_slots(
+            acpi::ssdt::PcieHostBridgeEntry {
+                index: bridge.index,
+                segment: bridge.segment,
+                start_bus: bridge.start_bus,
+                end_bus: bridge.end_bus,
+                ecam_range: bridge.ecam_range,
+                low_mmio: bridge.low_mmio,
+                high_mmio: bridge.high_mmio,
+                cxl: bridge.cxl.is_some(),
+                vnode: bridge.vnode,
+                preserve_boot_config: bridge.preserve_boot_config,
+            },
+            slots,
+        );
 
         if let Some(cxl) = &bridge.cxl {
             if let Err(source) = cedt.add_cxl_host_bridge(
@@ -496,6 +508,17 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 )
                 .as_bytes(),
             );
+        }
+        for range in self.mem_layout.hotplug_ram() {
+            let mut affinity = acpi_spec::srat::SratMemory::new(
+                range.range.start(),
+                range.range.len(),
+                range.vnode,
+            );
+            affinity.flags = (acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                | acpi_spec::srat::SratMemoryFlags::HOT_PLUGGABLE.0)
+                .into();
+            srat_extra.extend_from_slice(affinity.as_bytes());
         }
         for gi in self.generic_initiators {
             srat_extra.extend_from_slice(
@@ -1174,6 +1197,19 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
     where
         F: FnOnce(&mut dsdt::Dsdt),
     {
+        self.build_acpi_tables_with_pcie_hotplug(gpa, &[], add_devices_to_dsdt)
+    }
+
+    /// Builds ACPI tables with ACPI managed PCIe slots.
+    pub fn build_acpi_tables_with_pcie_hotplug<F>(
+        &self,
+        gpa: u64,
+        slots: &[PcieHotplugSlot],
+        add_devices_to_dsdt: F,
+    ) -> BuiltAcpiTables
+    where
+        F: FnOnce(&mut dsdt::Dsdt),
+    {
         let mut dsdt_data = dsdt::Dsdt::new();
         // Name(\_S0, Package(2){0, 0})
         dsdt_data.add_object(&dsdt::NamedObject::new(
@@ -1205,10 +1241,15 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
             dsdt_data.add_object(&proc);
         }
 
-        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes())
+        self.build_acpi_tables_inner(gpa, &dsdt_data.to_bytes(), slots)
     }
 
-    fn build_acpi_tables_inner(&self, gpa: u64, dsdt: &[u8]) -> BuiltAcpiTables {
+    fn build_acpi_tables_inner(
+        &self,
+        gpa: u64,
+        dsdt: &[u8],
+        slots: &[PcieHotplugSlot],
+    ) -> BuiltAcpiTables {
         let mut b = acpi::builder::Builder::new(gpa + 0x1000, OEM_INFO);
 
         let dsdt = b.append_raw(dsdt);
@@ -1359,7 +1400,7 @@ impl<T: AcpiTopology> AcpiTablesBuilder<'_, T> {
                 self.with_iort(|t| b.append(t));
             }
 
-            let pcie_tables = build_pcie_acpi_tables(self.pcie_host_bridges)
+            let pcie_tables = build_pcie_acpi_tables_with_hotplug(self.pcie_host_bridges, slots)
                 .expect("PCIe ACPI table build should not fail");
             b.append_raw(&pcie_tables.ssdt);
             if let Some(cedt) = pcie_tables.cedt {
@@ -1534,6 +1575,54 @@ mod test {
                 iommu: None,
             },
         }
+    }
+
+    #[test]
+    fn srat_dynamic_only_node_has_hotplug_affinity_not_boot_ram() {
+        let boot = new_mem();
+        let topology = TopologyBuilder::new_x86().build(2).unwrap();
+        let bridges = vec![];
+        let memory = MemoryLayout::new_from_resolved_ranges(
+            boot.ram().to_vec(),
+            vec![vm_topology::memory::MemoryRangeWithNode {
+                range: MemoryRange::new(2 * TB..2 * TB + GB),
+                vnode: 7,
+            }],
+            boot.mmio().to_vec(),
+            vec![],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let srat = new_builder(&memory, &topology, &bridges).build_srat();
+        let mut found = false;
+        acpi_spec::srat::parse_srat(
+            &srat,
+            |_| {},
+            |range| {
+                if u32::from(range.proximity_domain) == 7 {
+                    assert_eq!(
+                        u32::from(range.flags),
+                        acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                            | acpi_spec::srat::SratMemoryFlags::HOT_PLUGGABLE.0
+                    );
+                    assert_eq!(
+                        (u64::from(u32::from(range.high_address)) << 32)
+                            | u64::from(u32::from(range.low_address)),
+                        2 * TB
+                    );
+                    found = true;
+                } else {
+                    assert_eq!(
+                        u32::from(range.flags),
+                        acpi_spec::srat::SratMemoryFlags::ENABLED.0
+                    );
+                }
+            },
+        )
+        .unwrap();
+        assert!(found);
+        assert_eq!(memory.ram(), boot.ram());
     }
 
     #[test]

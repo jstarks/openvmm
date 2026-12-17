@@ -496,9 +496,12 @@ dependencies = [
  "net_backend_resources",
  "net_tap",
  "netvsp_resources",
+ "ntapi",
  "openvmm_defs",
  "openvmm_helpers",
+ "pal",
  "pal_async",
+ "parking_lot",
  "petri",
  "petri_artifact_resolver_openvmm_known_paths",
  "petri_artifacts_common",
@@ -506,11 +509,13 @@ dependencies = [
  "petri_artifacts_vmm_test",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "test_with_tracing",
  "tracing",
  "virtio_resources",
  "vm_resource",
+ "which 8.0.0",
  "windows 0.62.0",
 ]
 
@@ -893,6 +898,7 @@ name = "closeable_mutex"
 version = "0.0.0"
 dependencies = [
  "parking_lot",
+ "static_assertions",
 ]
 
 [[package]]
@@ -1366,6 +1372,7 @@ dependencies = [
  "mesh_worker",
  "pal_async",
  "socket2",
+ "test_with_tracing",
  "tracelimit",
  "tracing",
  "vmm_core_defs",
@@ -1501,7 +1508,6 @@ dependencies = [
  "thiserror 2.0.16",
  "unix_socket",
  "vmsocket",
- "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -1804,6 +1810,22 @@ dependencies = [
  "nvme_spec",
  "pal",
  "scsi_buffers",
+]
+
+[[package]]
+name = "disk_physical"
+version = "0.0.0"
+dependencies = [
+ "disk_backend",
+ "disk_backend_resources",
+ "disk_file",
+ "inspect",
+ "pal",
+ "scsi_buffers",
+ "tempfile",
+ "thiserror 2.0.16",
+ "vm_resource",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
@@ -2278,6 +2300,7 @@ dependencies = [
 name = "fdt"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -2506,6 +2529,7 @@ dependencies = [
  "clap",
  "flowey",
  "flowey_cli",
+ "flowey_core",
  "flowey_lib_common",
  "flowey_lib_hvlite",
  "log",
@@ -3451,6 +3475,7 @@ dependencies = [
 name = "guestmem_core"
 version = "0.0.0"
 dependencies = [
+ "test_with_tracing",
  "thiserror 2.0.16",
  "zerocopy",
 ]
@@ -3932,7 +3957,10 @@ name = "hyperv_ic_resources"
 version = "0.0.0"
 dependencies = [
  "mesh",
+ "test_with_tracing",
+ "thiserror 2.0.16",
  "vm_resource",
+ "widestring",
 ]
 
 [[package]]
@@ -4775,6 +4803,7 @@ dependencies = [
  "anyhow",
  "widestring",
  "windows-sys 0.61.0",
+ "zerocopy",
 ]
 
 [[package]]
@@ -4797,6 +4826,8 @@ dependencies = [
  "pci_core",
  "safe_intrinsics",
  "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
  "user_driver",
  "user_driver_emulated_mock",
@@ -4831,9 +4862,13 @@ name = "membacking"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "bitvec",
+ "blocking",
  "futures",
  "getrandom 0.4.2",
  "guestmem",
+ "guestmem_core",
  "hvdef",
  "inspect",
  "inspect_counters",
@@ -5212,9 +5247,9 @@ dependencies = [
 
 [[package]]
 name = "mshv-bindings"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b4b2414499597c6e31b1cd25239f19e8e8c55023b3bf8fcfa44d927cff6a123"
+checksum = "3afc9f67bc95eec8d1b936515e84351ec6698ad511e2ee0f45c13531265504cc"
 dependencies = [
  "libc",
  "num_enum",
@@ -5226,9 +5261,9 @@ dependencies = [
 
 [[package]]
 name = "mshv-ioctls"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c30d1b5b76a709e30b46248f52bbb44dde04a659d6d58255c7f06c88d528d210"
+checksum = "a282f87d11105de6fca8e4b0a61833508db1198c0141c17ddf244224f8b0a2e9"
 dependencies = [
  "libc",
  "mshv-bindings",
@@ -6112,6 +6147,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spin",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "uart_16550",
  "uefi",
@@ -6124,6 +6160,7 @@ name = "opentmk_decoder"
 version = "0.0.0"
 dependencies = [
  "bitfield-struct 0.11.0",
+ "thiserror 2.0.16",
  "zerocopy",
 ]
 
@@ -6159,6 +6196,7 @@ dependencies = [
  "opentmk_exec_packet",
  "postcard",
  "spin",
+ "thiserror 2.0.16",
  "uart_16550",
  "uefi",
  "zerocopy",
@@ -6176,7 +6214,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "crypto",
  "embed-resource",
@@ -6209,7 +6247,7 @@ dependencies = [
 
 [[package]]
 name = "openvmm_build_info"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "test_with_tracing",
 ]
@@ -6264,6 +6302,7 @@ dependencies = [
  "mesh",
  "mesh_worker",
  "missing_dev",
+ "nvme_resources",
  "openvmm_defs",
  "openvmm_pcat_locator",
  "pal",
@@ -6334,6 +6373,7 @@ dependencies = [
  "openvmm_pcat_locator",
  "serial_uart_resources",
  "smbios_defs",
+ "sparse_mmap",
  "thiserror 2.0.16",
  "tpm_resources",
  "unix_socket",
@@ -6366,6 +6406,7 @@ dependencies = [
  "dirs",
  "disk_backend_resources",
  "disk_crypt_resources",
+ "disk_physical",
  "disk_vhdmp",
  "firmware_uefi_resources",
  "floppy_resources",
@@ -6501,6 +6542,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "disk_backend_resources",
+ "disk_physical",
  "disk_vhd1",
  "disk_vhdmp",
  "disk_vmdk",
@@ -6515,6 +6557,7 @@ dependencies = [
  "pal_async",
  "sparse_mmap",
  "tempfile",
+ "test_with_tracing",
  "tracing",
  "vm_resource",
 ]
@@ -6561,6 +6604,7 @@ dependencies = [
  "disk_delay",
  "disk_file",
  "disk_layered",
+ "disk_physical",
  "disk_prwrap",
  "disk_vhd1",
  "disk_vhdmp",
@@ -6605,6 +6649,7 @@ dependencies = [
  "virtio",
  "virtio_blk",
  "virtio_console",
+ "virtio_mem",
  "virtio_net",
  "virtio_p9",
  "virtio_pmem",
@@ -6902,8 +6947,10 @@ dependencies = [
  "inspect",
  "mesh",
  "open_enum",
+ "pal_async",
  "pal_event",
  "parking_lot",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -8359,6 +8406,7 @@ dependencies = [
  "minimal_rt_build",
  "sidecar_defs",
  "spin",
+ "thiserror 2.0.16",
  "uart_16550",
  "x86defs",
  "zerocopy",
@@ -9150,9 +9198,11 @@ dependencies = [
 name = "tmk_core"
 version = "0.0.0"
 dependencies = [
+ "aarch64defs",
  "arrayvec",
  "minimal_rt",
  "minimal_rt_build",
+ "thiserror 2.0.16",
  "tmk_protocol",
  "x86defs",
 ]
@@ -9214,6 +9264,7 @@ dependencies = [
  "virt_kvm",
  "virt_mshv",
  "virt_mshv_vtl",
+ "virt_support_gic",
  "virt_whp",
  "vm_loader",
  "vm_topology",
@@ -10420,8 +10471,11 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chipset_device",
+ "futures",
  "guestmem",
  "inspect",
+ "mesh",
  "pal_async",
  "pal_event",
  "socket2",
@@ -10447,6 +10501,8 @@ dependencies = [
  "open_enum",
  "pal_async",
  "parking_lot",
+ "socket2",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "unix_socket",
  "zerocopy",
@@ -10675,6 +10731,7 @@ dependencies = [
  "virt",
  "virt_support_aarch64emu",
  "virt_support_apic",
+ "virt_support_gic",
  "virt_support_x86emu",
  "vm_topology",
  "vmcore",
@@ -10729,6 +10786,7 @@ dependencies = [
  "memory_range",
  "parking_lot",
  "test_with_tracing",
+ "thiserror 2.0.16",
  "tracelimit",
  "tracing",
  "vm_topology",
@@ -10833,6 +10891,7 @@ dependencies = [
  "chipset_device",
  "disk_backend",
  "disk_hook",
+ "disklayer_ram",
  "futures",
  "guestmem",
  "inspect",
@@ -10876,6 +10935,33 @@ dependencies = [
  "virtio_resources",
  "vm_resource",
  "vmcore",
+]
+
+[[package]]
+name = "virtio_mem"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chipset_device",
+ "futures",
+ "guestmem",
+ "inspect",
+ "membacking",
+ "memory_range",
+ "mesh",
+ "pal_async",
+ "pal_event",
+ "parking_lot",
+ "pci_core",
+ "task_control",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "virtio",
+ "virtio_resources",
+ "vm_resource",
+ "vmcore",
+ "zerocopy",
 ]
 
 [[package]]
@@ -10935,12 +11021,16 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blocking",
+ "chipset_device",
  "futures",
  "guestmem",
  "inspect",
  "pal_async",
+ "pci_core",
  "sparse_mmap",
  "task_control",
+ "tempfile",
+ "test_with_tracing",
  "tracing",
  "virtio",
  "virtio_resources",
@@ -11764,8 +11854,10 @@ dependencies = [
  "disk_vhd1",
  "disk_vhdmp",
  "disk_vmdk",
+ "disklayer_vhdx",
  "fs-err",
  "futures",
+ "gdma_resources",
  "get_resources",
  "guestmem",
  "guid",
@@ -11804,6 +11896,7 @@ dependencies = [
  "tracing",
  "unix_socket",
  "vfio_assigned_device_resources",
+ "vhdx",
  "virt",
  "virt_kvm",
  "virt_mshv",
@@ -13014,6 +13107,7 @@ dependencies = [
  "serde_json",
  "syn 3.0.4",
  "tempfile",
+ "test_with_tracing",
  "toml_edit",
  "walkdir",
  "which 8.0.0",

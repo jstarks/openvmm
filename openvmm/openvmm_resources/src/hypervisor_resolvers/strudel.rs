@@ -8,7 +8,8 @@
     feature = "strudel"
 ))]
 
-use hypervisor_resources::{HypervisorKind, StrudelHandle};
+use hypervisor_resources::HypervisorKind;
+use hypervisor_resources::StrudelHandle;
 use openvmm_core::hypervisor_backend::ResolvedHypervisorBackend;
 
 /// Constructs the strict native-JIT software partition backend.

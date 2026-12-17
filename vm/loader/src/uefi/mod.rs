@@ -296,8 +296,6 @@ pub enum Error {
     InvalidSharedGpaBoundary,
     #[error("Invalid config type")]
     InvalidConfigType(String),
-    #[error("x86_64 UEFI firmware requires the hypervisor to be enabled")]
-    HvRequired,
     #[error("Importer error")]
     Importer(#[source] anyhow::Error),
     #[error("PageTableBuilder: {0}")]
@@ -358,8 +356,9 @@ pub mod x86_64 {
 
     /// Load a UEFI image with the provided config type.
     ///
-    /// `hv_enabled` describes the exposed Hyper-V enlightenments. An
-    /// unenlightened software backend still uses the ordinary SEC handoff.
+    /// Hyper-V enlightenments do not affect the X64 SEC register handoff.
+    /// Unenlightened firmware requires the corresponding configuration flags
+    /// and timer information in the configuration blob.
     pub fn load(
         importer: &mut dyn ImageLoad<X86Register>,
         image: &[u8],
@@ -825,7 +824,7 @@ pub mod x86_64 {
 
     /// Create a hypervisor SNP CPUID page with the default values.
     fn create_snp_cpuid_page() -> HV_PSP_CPUID_PAGE {
-        let mut cpuid_page = HV_PSP_CPUID_PAGE::default();
+        let mut cpuid_page = HV_PSP_CPUID_PAGE::new_zeroed();
 
         for (i, required_leaf) in crate::cpuid::SNP_REQUIRED_CPUID_LEAF_LIST_UEFI
             .iter()

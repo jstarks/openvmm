@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 use crate::native_memory::PartitionMemory;
-use guestmem::{AlignedHeapMemory, GuestMemory, GuestMemoryAccess, WriteTracker};
+use guestmem::AlignedHeapMemory;
+use guestmem::GuestMemory;
+use guestmem::GuestMemoryAccess;
+use guestmem::WriteTracker;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use virt::PartitionMemoryMap;
@@ -26,6 +29,10 @@ unsafe impl GuestMemoryAccess for ObservedAllocation {
 
     fn write_tracker(&self) -> Option<WriteTracker> {
         Some(self.tracker.clone())
+    }
+
+    fn cache_backing(&self) -> Option<guestmem::cached::CacheBacking> {
+        self.allocation.cache_backing()
     }
 }
 

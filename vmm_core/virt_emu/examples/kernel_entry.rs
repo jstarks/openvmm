@@ -8,40 +8,65 @@
 // xtask-fmt allow-target-arch cpu-intrinsic -- Uses the native x86 WB provider.
 #[cfg(all(guest_arch = "x86_64", target_arch = "x86_64"))]
 mod native {
-    use anyhow::{Context, bail, ensure};
-    use futures::future::{Either, select};
+    use anyhow::Context;
+    use anyhow::bail;
+    use anyhow::ensure;
+    use futures::future::Either;
+    use futures::future::select;
     use futures::task::AtomicWaker;
-    use guestmem::{GuestMemory, GuestMemoryAccess, WriteTracker};
+    use guestmem::GuestMemory;
+    use guestmem::GuestMemoryAccess;
+    use guestmem::WriteTracker;
     use hvdef::Vtl;
-    use loader::linux::{AcpiTables, InitrdAddressType, InitrdConfig};
+    use loader::linux::AcpiTables;
+    use loader::linux::InitrdAddressType;
+    use loader::linux::InitrdConfig;
 
     use chipset_device_resources::IRQ_LINE_SET;
-    use pal_async::{DefaultDriver, DefaultPool};
+    use pal_async::DefaultDriver;
+    use pal_async::DefaultPool;
     use parking_lot::Mutex;
-    use sha2::{Digest, Sha256};
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use sha2::Digest;
+    use sha2::Sha256;
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+    use std::collections::VecDeque;
     use std::ffi::CString;
     use std::fs::File;
     use std::pin::Pin;
     use std::ptr::NonNull;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::task::{Context as TaskContext, Poll};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+    use std::task::Context as TaskContext;
+    use std::task::Poll;
     use std::time::Instant;
+    use virt::BindProcessor;
+    use virt::Hypervisor;
+    use virt::Partition;
+    use virt::PartitionConfig;
+    use virt::PartitionMemoryMap;
+    use virt::Processor;
+    use virt::ProtoPartition;
+    use virt::ProtoPartitionConfig;
+    use virt::ProtoPartitionIsolation;
+    use virt::StopVpSource;
+    use virt::VpHaltReason;
+    use virt::VpIndex;
     use virt::io::CpuIo;
     use virt::vp::AccessVpState;
-    use virt::{
-        BindProcessor, Hypervisor, Partition, PartitionConfig, PartitionMemoryMap, Processor,
-        ProtoPartition, ProtoPartitionConfig, ProtoPartitionIsolation, StopVpSource, VpHaltReason,
-        VpIndex,
-    };
-    use virt_emu::backend::{EmuHypervisor, EmuPartition, Error};
+    use virt_emu::backend::EmuHypervisor;
+    use virt_emu::backend::EmuPartition;
+    use virt_emu::backend::Error;
     use vm_topology::memory::MemoryLayout;
     use vm_topology::processor::TopologyBuilder;
     use vm_topology::processor::x86::X2ApicState;
-    use vmcore::vm_task::{VmTaskDriverSource, thread::ThreadDriverBackend};
-    use vmcore::vmtime::{VmTime, VmTimeKeeper};
-    use vmm_core::acpi_builder::{AcpiArchConfig, AcpiTablesBuilder};
+    use vmcore::vm_task::VmTaskDriverSource;
+    use vmcore::vm_task::thread::ThreadDriverBackend;
+    use vmcore::vmtime::VmTime;
+    use vmcore::vmtime::VmTimeKeeper;
+    use vmm_core::acpi_builder::AcpiArchConfig;
+    use vmm_core::acpi_builder::AcpiTablesBuilder;
 
     const RAM: u64 = 512 * 1024 * 1024;
 

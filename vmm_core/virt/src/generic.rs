@@ -453,6 +453,7 @@ pub trait ProtoPartition {
     ///
     /// The memory builder must install this before exposing device/loader views.
     /// CPU accesses through partition mappings have their own coherence protocol.
+    #[cfg(feature = "write-observation")]
     fn memory_write_tracker(&self) -> Option<guestmem::WriteTracker> {
         None
     }

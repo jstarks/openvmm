@@ -5,15 +5,19 @@
 
 use crate::native_memory::PartitionMemory;
 use crate::write_watch::WriteWatch;
-use anyhow::{Result, bail, ensure};
+use anyhow::Result;
+use anyhow::bail;
+use anyhow::ensure;
 use guestmem::GuestMemory;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 use virt::PartitionMemoryMap;
 use x86_system::WordAccess;
-use x86_system::mmu::translate::{Progress, Translator};
-use x86_system::mmu::{Access, Config};
+use x86_system::mmu::Access;
+use x86_system::mmu::Config;
+use x86_system::mmu::translate::Progress;
+use x86_system::mmu::translate::Translator;
 
 const SAMPLE_BATCHES: u64 = 4093;
 const MAX_SAMPLES: usize = 65_536;

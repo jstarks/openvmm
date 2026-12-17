@@ -14,20 +14,31 @@
 // explicit diagnostic captures use a fault-recovering copy.
 #![allow(unsafe_code)]
 
-use crate::write_watch::{Watched, WriteWatch};
+use crate::write_watch::Watched;
+use crate::write_watch::WriteWatch;
 use guestmem::WriteTracker;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 use virt::PartitionMemoryMap;
 use x86_system::memory::physical;
 #[cfg(test)]
-use x86_system::memory::physical::{
-    AtomicOperation, AtomicResult, CodeToken, CopyErrorKind, PhysicalRam,
-};
-use x86_system::ram_ranges::{
-    self as ram_ranges, Access, CaptureError, PartitionRam, RamRange as Mapping, RangeError,
-};
+use x86_system::memory::physical::AtomicOperation;
+#[cfg(test)]
+use x86_system::memory::physical::AtomicResult;
+#[cfg(test)]
+use x86_system::memory::physical::CodeToken;
+#[cfg(test)]
+use x86_system::memory::physical::CopyErrorKind;
+#[cfg(test)]
+use x86_system::memory::physical::PhysicalRam;
+use x86_system::ram_ranges::Access;
+use x86_system::ram_ranges::CaptureError;
+use x86_system::ram_ranges::PartitionRam;
+use x86_system::ram_ranges::RamRange as Mapping;
+use x86_system::ram_ranges::RangeError;
+use x86_system::ram_ranges::{self as ram_ranges};
 
 /// Failure of the physical RAM interface, not an architectural guest exception.
 #[derive(Debug, thiserror::Error)]
@@ -151,8 +162,8 @@ impl PartitionMemory {
         self.ram.prepare()
     }
 
-    /// Stops every VP and external writer, captures code and records a
-    /// watched observation of it.
+    /// Stops every VP, publishes external-write observation, then reads code.
+    /// Concurrent external writes may invalidate the result before return.
     pub(crate) fn capture_code<const N: usize>(
         &self,
         address: u64,
@@ -172,8 +183,9 @@ impl PartitionMemory {
                     let mapping = Mapping::region(mappings, at)?;
                     let count = (N - copied).min((mapping.end - at) as usize);
                     let src = mapping.data.wrapping_add((at - mapping.start) as usize);
-                    // SAFETY: every VP is stopped and the mappings are pinned;
-                    // external writers are excluded. A host fault aborts capture.
+                    // SAFETY: every VP is stopped and the mappings are pinned.
+                    // Concurrent external writes revoke the observation, and a
+                    // host fault aborts capture.
                     unsafe {
                         trycopy::try_copy(src, bytes[copied..].as_mut_ptr(), count)?;
                     }
@@ -283,7 +295,8 @@ mod tests {
     use sparse_mmap::SparseMapping;
     use std::ops::Deref;
 
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
+    use std::sync::Barrier;
     use std::thread;
     use test_with_tracing::test;
 

@@ -10,11 +10,17 @@ mod native {
     use std::io;
     use std::sync::Arc;
     use std::time::Instant;
-    use strudel::{Machine, RunBudget, Stop as BatchStop};
+    use strudel::Machine;
+    use strudel::RunBudget;
+    use strudel::Stop as BatchStop;
     use virt::PartitionMemoryMap;
     use virt_emu::native_memory::PartitionMemory;
-    use x86_system::arch::system::{SegmentState, SystemState};
-    use x86_system::{Config, CpuState, State, Tables};
+    use x86_system::Config;
+    use x86_system::CpuState;
+    use x86_system::State;
+    use x86_system::Tables;
+    use x86_system::arch::system::SegmentState;
+    use x86_system::arch::system::SystemState;
 
     type Error = Box<dyn std::error::Error + Send + Sync>;
     const CODE: u64 = 0x10000;

@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [features]
 gdb = ["vmm_core/gdb"]
+write-observation = ["membacking/write-observation", "virt/write-observation"]
 
 [dev-dependencies]
 test_with_tracing.workspace = true
@@ -70,6 +71,7 @@ ide.workspace = true
 floppy.workspace = true
 input_core.workspace = true
 missing_dev.workspace = true
+nvme_resources.workspace = true
 pci_bus.workspace = true
 pci_core.workspace = true
 pci_resource_assignment.workspace = true

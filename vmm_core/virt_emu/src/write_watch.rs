@@ -3,25 +3,41 @@
 
 //! External write observations, not guest fetch authorization.
 //!
-//! Strudel's partition RAM stops every VP and then asks this observer to
-//! exclude external writers while it captures code or watches a page.
+//! Strudel's partition RAM stops every VP and publishes an observation before
+//! reading code. External writers may proceed concurrently; completed writes
+//! revoke the observation before returning, not an already-admitted entry.
 //! Observations do not qualify guest execution permissions. A qualified fetch
 //! may reuse a decoded receipt while its physical code observation is valid.
 
-use guestmem::{WriteObserver, WriteTracker};
+use guestmem::WriteObserver;
+use guestmem::WriteRegistration;
+use guestmem::WriteTracker;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::{Arc, Weak};
-use x86_system::memory::physical::{CodeValidity, PageWatch};
+use std::sync::Arc;
+use std::sync::Weak;
+use x86_system::memory::physical::CodeValidity;
+use x86_system::memory::physical::PageWatch;
 use x86_system::ram_ranges::ExternalWriters;
 
 #[derive(Default)]
 struct WatchIndex {
     /// Whole aligned pages, the common case for code preparation.
-    pages: BTreeMap<u64, SmallVec<[Weak<PageWatch>; 1]>>,
-    ranges: Vec<(Range<u64>, Weak<PageWatch>)>,
+    pages: BTreeMap<u64, SmallVec<[Observation; 1]>>,
+    ranges: Vec<(Range<u64>, Observation)>,
+}
+
+struct Observation {
+    watch: Weak<PageWatch>,
+    _registration: WriteRegistration,
+}
+
+impl Observation {
+    fn is_valid(&self) -> bool {
+        self.watch.upgrade().is_some_and(|watch| watch.is_valid())
+    }
 }
 
 #[derive(Default)]
@@ -37,14 +53,14 @@ impl WriteObserver for Watches {
         index
             .pages
             .extract_if(pages, |_, watches| {
-                for watch in watches.iter().filter_map(Weak::upgrade) {
+                for watch in watches.iter().filter_map(|entry| entry.watch.upgrade()) {
                     watch.revoke();
                 }
                 true
             })
             .for_each(drop);
-        index.ranges.retain(|(watched, weak)| {
-            let Some(watch) = weak.upgrade() else {
+        index.ranges.retain(|(watched, observation)| {
+            let Some(watch) = observation.watch.upgrade() else {
                 return false;
             };
             if watched.start < range.end && range.start < watched.end {
@@ -84,24 +100,32 @@ impl WriteWatch {
 }
 
 impl ExternalWriters for WriteWatch {
-    fn watch(&self, range: Range<u64>, during: &mut dyn FnMut()) -> Arc<PageWatch> {
-        self.tracker.synchronize(|| {
-            during();
-            let watch = Arc::new(PageWatch::default());
-            let mut index = self.watches.0.lock();
-            if range.start.is_multiple_of(4096) && range.end.checked_sub(range.start) == Some(4096)
-            {
-                // The address identifies which watches to revoke, not the
-                // observation: an old token can outlive an unmap and remap.
-                let watches = index.pages.entry(range.start / 4096).or_default();
-                watches.retain(|weak| weak.upgrade().is_some_and(|watch| watch.is_valid()));
-                watches.push(Arc::downgrade(&watch));
-            } else {
-                index.ranges.retain(|(_, weak)| weak.strong_count() != 0);
-                index.ranges.push((range, Arc::downgrade(&watch)));
-            }
-            watch
-        })
+    fn watch(&self, range: Range<u64>) -> Arc<PageWatch> {
+        self.tracker
+            .register(range.clone(), |registration| {
+                let watch = Arc::new(PageWatch::default());
+                let observation = Observation {
+                    watch: Arc::downgrade(&watch),
+                    _registration: registration,
+                };
+                let mut index = self.watches.0.lock();
+                if range.start.is_multiple_of(4096)
+                    && range.end.checked_sub(range.start) == Some(4096)
+                {
+                    // The address identifies which watches to revoke, not the
+                    // observation: an old token can outlive an unmap and remap.
+                    let watches = index.pages.entry(range.start / 4096).or_default();
+                    watches.retain(|observation| observation.is_valid());
+                    watches.push(observation);
+                } else {
+                    index
+                        .ranges
+                        .retain(|(_, observation)| observation.is_valid());
+                    index.ranges.push((range, observation));
+                }
+                watch
+            })
+            .expect("partition code watches use nonempty ranges in the tracker domain")
     }
 }
 
@@ -140,14 +164,16 @@ mod tests {
     use virt::PartitionMemoryMap;
     use x86_system::WordAccess;
     use x86_system::memory::physical::PhysicalRam;
-    use x86_system::mmu::translate::{Progress, Request, Translator};
+    use x86_system::mmu::translate::Progress;
+    use x86_system::mmu::translate::Request;
+    use x86_system::mmu::translate::Translator;
 
     fn tracked(watches: &WriteWatch) -> PartitionMemory {
         PartitionMemory::with_write_watch(watches, vec![0..u64::MAX])
     }
 
     fn watch(watches: &WriteWatch, range: Range<u64>) -> Arc<PageWatch> {
-        watches.watch(range, &mut || {})
+        watches.watch(range)
     }
 
     #[test]
@@ -170,7 +196,10 @@ mod tests {
             let first = ram.code_token(0, 1).unwrap();
             for _ in 0..64 {
                 assert!(first.same_observation(ram.code_token(64, 15).unwrap()));
-                assert_eq!(watches.watches.0.lock().pages[&0][0].strong_count(), 1);
+                assert_eq!(
+                    watches.watches.0.lock().pages[&0][0].watch.strong_count(),
+                    1
+                );
             }
         }
         mappings.unmap_range(0, 4096).unwrap();
@@ -212,6 +241,88 @@ mod tests {
         assert!(!token.is_valid());
         let access = mappings.access();
         assert!(access.ram().code_token(0, 1).is_none());
+    }
+
+    #[test]
+    fn an_existing_cached_device_view_invalidates_renewed_page_observations() {
+        let watches = WriteWatch::default();
+        let mappings = Arc::new(tracked(&watches));
+        let memory = MappedTestMemory::observed(mappings, &[0; 8192], watches.tracker());
+        let mut cached = memory.cache_range(0, 8192);
+        let first = watch(&watches, 0..4096);
+        let neighbor = watch(&watches, 4096..8192);
+        guestmem::cached::with_access(|scope| {
+            let access = cached.access(scope);
+            access.write_plain(8, &42u64).unwrap();
+            assert!(!first.is_valid());
+            assert!(neighbor.is_valid());
+        });
+        let renewed = watch(&watches, 0..4096);
+        guestmem::cached::with_access(|scope| {
+            cached.access(scope).write_at(4095, &[3, 4]).unwrap();
+            assert!(!renewed.is_valid());
+            assert!(!neighbor.is_valid());
+        });
+        assert_eq!(memory.read_plain::<u64>(8).unwrap(), 42);
+        assert_eq!(memory.read_plain::<[u8; 2]>(4095).unwrap(), [3, 4]);
+    }
+
+    #[test]
+    fn reobservation_prunes_revoked_and_dropped_registrations_without_losing_interest() {
+        let watches = WriteWatch::default();
+        let revoked = watch(&watches, 0..4096);
+        revoked.revoke();
+        let dropped = watch(&watches, 0..4096);
+        assert_eq!(watches.watches.0.lock().pages[&0].len(), 1);
+        drop(dropped);
+        let live = watch(&watches, 0..4096);
+        assert_eq!(watches.watches.0.lock().pages[&0].len(), 1);
+        watches.tracker().notify_write(8, 1).unwrap();
+        assert!(!live.is_valid());
+        assert!(!revoked.is_valid());
+        assert!(watches.watches.0.lock().pages.is_empty());
+    }
+
+    #[test]
+    fn registration_can_be_invalidated_by_a_cached_writer_while_draining() {
+        let watches = WriteWatch::default();
+        let mappings = Arc::new(tracked(&watches));
+        let memory = MappedTestMemory::observed(mappings, &[0; 4096], watches.tracker());
+        let mut cached = memory.cache_range(0, 4096);
+        let (published, publication) = std::sync::mpsc::sync_channel(0);
+        std::thread::scope(|threads| {
+            guestmem::cached::with_access(|scope| {
+                let access = cached.access(scope);
+                threads.spawn(|| published.send(watch(&watches, 0..4096)).unwrap());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    if watches
+                        .watches
+                        .0
+                        .try_lock()
+                        .is_some_and(|index| index.pages.contains_key(&0))
+                    {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "watch publication held its index lock across the grace period"
+                    );
+                    std::thread::yield_now();
+                }
+                access.write_plain(8, &42u64).unwrap();
+                assert!(watches.watches.0.lock().pages.is_empty());
+                assert!(matches!(
+                    publication.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+            });
+            let observation = publication
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(!observation.is_valid());
+        });
+        assert_eq!(memory.read_plain::<u64>(8).unwrap(), 42);
     }
 
     #[test]

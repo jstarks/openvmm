@@ -3,7 +3,8 @@
 
 //! Test support utilities: in-memory file backing store and I/O interceptors.
 
-use crate::{AsyncFile, AsyncFileExt};
+use crate::AsyncFile;
+use crate::AsyncFileExt;
 use parking_lot::Mutex;
 use std::borrow::Borrow;
 use std::sync::Arc;
@@ -233,17 +234,6 @@ impl AsyncFile for InMemoryFile {
 /// - `from_durable(data)` → creates a new file from a crash snapshot.
 pub struct CrashTestFile {
     inner: Mutex<CrashTestFileInner>,
-}
-
-impl std::fmt::Debug for CrashTestFile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let inner = self.inner.lock();
-        f.debug_struct("CrashTestFile")
-            .field("durable_len", &inner.durable.len())
-            .field("volatile_len", &inner.volatile.len())
-            .field("flush_count", &inner.flush_count)
-            .finish()
-    }
 }
 
 struct CrashTestFileInner {

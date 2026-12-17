@@ -205,7 +205,7 @@ impl chipset_resources::ioapic::IoApicRouting for TestIoApicRoutes {
 }
 
 #[async_test]
-async fn prototype_tracker_observes_device_views_and_translated_subranges(driver: DefaultDriver) {
+async fn device_views_and_translated_subranges_invalidate_whole_core_pages(driver: DefaultDriver) {
     let (bytes, _) = fixture();
     let (partition, _binder, memory, _keeper) = build(&driver, &bytes).await;
     let first = partition.capture_code::<8>(CODE).unwrap();
@@ -214,14 +214,15 @@ async fn prototype_tracker_observes_device_views_and_translated_subranges(driver
     memory.write_plain(CODE, &0x1234u64).unwrap();
     assert!(!first.is_valid());
     assert_eq!(*first.value(), original);
-    assert!(next.is_valid());
+    assert!(!next.is_valid());
     let subrange = memory.subrange(CODE, 16, false).unwrap();
     assert!(!memory.supports_user_lock());
     assert!(!memory.supports_kernel_lock());
     assert!(!subrange.supports_user_lock());
     assert!(!subrange.supports_kernel_lock());
+    let renewed = partition.capture_code::<8>(CODE + 8).unwrap();
     subrange.write_plain(8, &0x5678u64).unwrap();
-    assert!(!next.is_valid());
+    assert!(!renewed.is_valid());
     let fresh = partition.capture_code::<8>(CODE + 8).unwrap();
     assert!(fresh.is_valid());
     assert_eq!(*fresh.value(), 0x5678u64.to_le_bytes());
@@ -953,7 +954,7 @@ async fn build_vps(
     }
     .unwrap();
     assert_eq!(proto.max_physical_address_size(), 48);
-    let tracker = proto.memory_write_tracker().unwrap();
+    let observer = proto.memory_write_observer().unwrap();
     let (partition, binders) = proto
         .build(PartitionConfig {
             mem_layout: &memory_layout,
@@ -965,7 +966,7 @@ async fn build_vps(
         .unwrap();
     assert_eq!(binders.len(), count as usize);
     let partition = Arc::new(partition);
-    let memory = MappedTestMemory::observed(partition.clone(), bytes, tracker);
+    let memory = MappedTestMemory::observed(partition.clone(), bytes, observer);
     (partition, binders, memory, keeper)
 }
 
@@ -2637,7 +2638,7 @@ async fn partition_unmap_and_remap_changes_ram_between_complete_cpu_batches(driv
     bytes[0x4000 + 0x16 * 8..0x4008 + 0x16 * 8].copy_from_slice(&0x17007u64.to_le_bytes());
     bytes[0x17000..0x17008].copy_from_slice(&0x3333u64.to_le_bytes());
     let replacement =
-        MappedTestMemory::observed(partition.clone(), &bytes, partition.write_tracker());
+        MappedTestMemory::observed(partition.clone(), &bytes, partition.write_observer());
     vp.set_execution_checkpoint(Some(CODE + program.len() as u64))
         .unwrap();
     devices.faults.lock().clear();

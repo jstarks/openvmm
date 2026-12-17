@@ -5,14 +5,15 @@ use crate::native_memory::PartitionMemory;
 use guestmem::AlignedHeapMemory;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryAccess;
-use guestmem::WriteTracker;
+use guestmem::WriteNotifier;
+use guestmem::WriteObserver;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use virt::PartitionMemoryMap;
 
 struct ObservedAllocation {
     allocation: Arc<AlignedHeapMemory>,
-    tracker: WriteTracker,
+    notifier: WriteNotifier,
 }
 
 // SAFETY: the shared allocation remains stable for the backing's lifetime.
@@ -27,8 +28,8 @@ unsafe impl GuestMemoryAccess for ObservedAllocation {
         self.allocation.len() as u64
     }
 
-    fn write_tracker(&self) -> Option<WriteTracker> {
-        Some(self.tracker.clone())
+    fn write_notifier(&self) -> Option<WriteNotifier> {
+        Some(self.notifier.clone())
     }
 
     fn cache_backing(&self) -> Option<guestmem::cached::CacheBacking> {
@@ -48,22 +49,22 @@ impl<M: PartitionMemoryMap> MappedTestMemory<M> {
         Self::build(map, bytes, None)
     }
 
-    pub fn observed(map: Arc<M>, bytes: &[u8], tracker: WriteTracker) -> Self {
-        Self::build(map, bytes, Some(tracker))
+    pub fn observed(map: Arc<M>, bytes: &[u8], observer: Arc<dyn WriteObserver>) -> Self {
+        Self::build(map, bytes, Some(observer))
     }
 
-    fn build(map: Arc<M>, bytes: &[u8], tracker: Option<WriteTracker>) -> Self {
+    fn build(map: Arc<M>, bytes: &[u8], observer: Option<Arc<dyn WriteObserver>>) -> Self {
         let mut allocation = AlignedHeapMemory::new(bytes.len());
         allocation.as_mut_bytes()[..bytes.len()].copy_from_slice(bytes);
         let size = allocation.len();
         let allocation = Arc::new(allocation);
         let data = allocation.mapping().unwrap().as_ptr();
-        let memory = match tracker {
-            Some(tracker) => GuestMemory::new(
+        let memory = match observer {
+            Some(observer) => GuestMemory::new(
                 "observed-test-memory",
                 ObservedAllocation {
                     allocation,
-                    tracker,
+                    notifier: WriteNotifier::new(0..size as u64, observer).unwrap(),
                 },
             ),
             None => GuestMemory::new("mapped-test-memory", allocation),

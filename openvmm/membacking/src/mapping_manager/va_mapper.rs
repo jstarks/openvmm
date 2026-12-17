@@ -57,6 +57,7 @@ use super::ram_plug_state::RamPlugState;
 use crate::MemoryObservationError;
 use crate::RemoteProcess;
 use crate::write_observation::WriteObservation;
+use crate::write_observation::WriteObserverConfig;
 use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::LocalBoxFuture;
@@ -1285,7 +1286,7 @@ impl VaMapper {
         remote_process: Option<RemoteProcess>,
         minimum_alignment: Option<usize>,
         config: VaMapperConfig,
-        observation: WriteObservation,
+        observation: WriteObserverConfig,
     ) -> Result<Self, VaMapperError> {
         let VaMapperConfig {
             eager,
@@ -1331,7 +1332,7 @@ impl VaMapper {
         }
         .map_err(VaMapperError::Reserve)?;
 
-        observation.validate_size(mapping.len() as u64)?;
+        let observation = observation.bind(mapping.len() as u64)?;
 
         // Name the VA reservation so it's identifiable in /proc/{pid}/smaps.
         mapping.set_name(0, mapping.len(), "guest-memory");
@@ -1416,11 +1417,11 @@ impl VaMapper {
         self.inner.mappings.install_host_access(host_access);
     }
 
-    /// Returns the length of the VA reservation in bytes.
     pub(crate) fn modify_backing<T>(&self, range: MemoryRange, during: impl FnOnce() -> T) -> T {
         self.inner.observation.modify(range, during)
     }
 
+    /// Returns the length of the VA reservation in bytes.
     pub fn len(&self) -> usize {
         self.inner.mapping.len()
     }
@@ -1467,8 +1468,8 @@ unsafe impl GuestMemoryAccess for VaMapper {
     }
 
     #[cfg(feature = "write-observation")]
-    fn write_tracker(&self) -> Option<guestmem::WriteTracker> {
-        self.inner.observation.tracker()
+    fn write_notifier(&self) -> Option<guestmem::WriteNotifier> {
+        self.inner.observation.notifier()
     }
 
     fn lock_kernel_gpns(&self, gpns: &[u64]) -> Result<bool, GuestMemoryBackingError> {
@@ -1959,7 +1960,7 @@ mod tests {
                 supports_locking: true,
                 supports_reclaim: true,
             },
-            WriteObservation::default(),
+            WriteObserverConfig::default(),
         )
         .await
         .unwrap();

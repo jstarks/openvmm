@@ -6,7 +6,7 @@
 //! Strudel's `PartitionRam` owns the mapping table, code observations and VP
 //! quiescence: mapping changes and code captures stop every VP, and running
 //! VPs read the table without locks. This adapter adds OpenVMM's mapping
-//! policy and the external write tracker. The partition's mapping owner
+//! policy and forwards backing write notifications. The partition's mapping owner
 //! reserves backing until synchronous unmap has returned.
 
 // UNSAFETY: partition-owned reservations are accessed only under a mapping lease,
@@ -14,9 +14,8 @@
 // explicit diagnostic captures use a fault-recovering copy.
 #![allow(unsafe_code)]
 
-use crate::write_watch::Watched;
-use crate::write_watch::WriteWatch;
-use guestmem::WriteTracker;
+use crate::write_notifications::Watched;
+use crate::write_notifications::WriteNotifications;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -50,7 +49,7 @@ pub enum RamError {
     #[error("empty or reversed code watch range")]
     InvalidWatchRange,
     /// This mapping table was constructed without write observation.
-    #[error("code watching requires a write tracker")]
+    #[error("code capture requires write notifications")]
     Untracked,
     /// The reserved backing could not be accessed. No recovery is invented.
     #[error("accessing physical RAM")]
@@ -66,7 +65,7 @@ pub enum MapError {
     /// The physical or host range wraps, or the host pointer is null.
     #[error("invalid physical or host mapping range")]
     InvalidRange,
-    /// The tracker cannot represent the mapping's translated exclusive end.
+    /// The mapping exceeds the fixed notification bitmap.
     #[error("physical mapping exceeds the write observer address space")]
     InvalidObserverRange,
     /// Host and guest natural scalar alignment must agree.
@@ -114,8 +113,8 @@ impl From<ram_ranges::MapError> for MapError {
 /// pointers cannot identify those aliases.
 #[derive(Debug)]
 pub struct PartitionMemory {
-    ram: PartitionRam,
-    tracker: Option<WriteTracker>,
+    ram: Arc<PartitionRam>,
+    writes: Option<WriteNotifications>,
 }
 
 impl Default for PartitionMemory {
@@ -129,21 +128,23 @@ impl PartitionMemory {
     /// treating every guest physical address as RAM.
     pub fn new() -> Self {
         Self {
-            ram: PartitionRam::new(None, vec![0..u64::MAX]),
-            tracker: None,
+            ram: Arc::new(PartitionRam::new(None, vec![0..u64::MAX])),
+            writes: None,
         }
     }
 
     /// Creates an empty table observing external writes through `watches`.
     /// `layout` lists the guest physical RAM ranges for the table's lifetime;
     /// every other address is MMIO.
-    pub(crate) fn with_write_watch(
-        watches: &WriteWatch,
+    pub(crate) fn with_write_notifications(
+        writes: &WriteNotifications,
         layout: impl Into<Box<[Range<u64>]>>,
     ) -> Self {
+        let ram = Arc::new(PartitionRam::new(Some(Arc::new(writes.clone())), layout));
+        writes.bind(&ram);
         Self {
-            ram: PartitionRam::new(Some(Arc::new(watches.clone())), layout),
-            tracker: Some(watches.tracker()),
+            ram,
+            writes: Some(writes.clone()),
         }
     }
 
@@ -154,6 +155,14 @@ impl PartitionMemory {
     /// The partition that VPs run on.
     pub fn partition(&self) -> &PartitionRam {
         &self.ram
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_observer(&self) -> Arc<dyn guestmem::WriteObserver> {
+        self.writes
+            .as_ref()
+            .expect("observed test partition")
+            .observer()
     }
 
     /// Prepares the code pages missed by earlier leases.
@@ -172,9 +181,13 @@ impl PartitionMemory {
             .checked_add(N as u64)
             .filter(|&end| end > address)
             .ok_or(RamError::InvalidWatchRange)?;
+        if let Some(writes) = &self.writes {
+            writes
+                .validate_end(end)
+                .map_err(|_| RamError::InvalidWatchRange)?;
+        }
         trycopy::initialize_try_copy();
-        let (bytes, watch) = self
-            .ram
+        self.ram
             .capture(address..end, |mappings| {
                 let mut bytes = [0; N];
                 let mut copied = 0;
@@ -197,8 +210,7 @@ impl PartitionMemory {
                 CaptureError::InvalidRange => RamError::InvalidWatchRange,
                 CaptureError::Untracked => RamError::Untracked,
                 CaptureError::Read(error) => error,
-            })?;
-        Ok(Watched::new(bytes, watch))
+            })
     }
 
     /// Borrows the mappings from a thread that is not running a VP.
@@ -242,11 +254,11 @@ impl PartitionMemoryMap for PartitionMemory {
         let end = addr
             .checked_add(u64::try_from(size).map_err(|_| MapError::InvalidRange)?)
             .ok_or(MapError::InvalidRange)?;
-        if let Some(tracker) = &self.tracker {
+        if let Some(writes) = &self.writes {
             // Validate once before insertion so notification cannot fail after
             // a committed scalar or exact-prefix copy due to address overflow.
-            tracker
-                .with_offset(end)
+            writes
+                .validate_end(end)
                 .map_err(|_| MapError::InvalidObserverRange)?;
         }
         // SAFETY: the caller reserves populated coherent WB backing until a

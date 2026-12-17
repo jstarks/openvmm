@@ -17,8 +17,8 @@ use crate::native_memory::PartitionMemory;
 use crate::native_memory::RamError;
 use crate::state_from_registers;
 use crate::update_registers;
-use crate::write_watch::Watched;
-use crate::write_watch::WriteWatch;
+use crate::write_notifications::Watched;
+use crate::write_notifications::WriteNotifications;
 use hvdef::Vtl;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -309,7 +309,7 @@ pub struct EmuProtoPartition {
     architectural_apic: bool,
     svm: x86_system::arch::svm::State,
     apic_ids: Box<[u32]>,
-    writes: WriteWatch,
+    writes: WriteNotifications,
 }
 
 /// Partition control and bounded external event ingress.
@@ -318,7 +318,6 @@ pub struct EmuPartition {
     caps: Arc<PartitionCapabilities>,
     control: Arc<Control>,
     ram: Arc<PartitionMemory>,
-    writes: WriteWatch,
 }
 
 enum CpuLifecycle {
@@ -760,7 +759,7 @@ impl EmuHypervisor {
             architectural_apic,
             svm,
             apic_ids,
-            writes: WriteWatch::default(),
+            writes: WriteNotifications::default(),
         })
     }
 }
@@ -773,8 +772,8 @@ impl ProtoPartition for EmuProtoPartition {
         48
     }
 
-    fn memory_write_tracker(&self) -> Option<guestmem::WriteTracker> {
-        Some(self.writes.tracker())
+    fn memory_write_observer(&self) -> Option<Arc<dyn guestmem::WriteObserver>> {
+        Some(self.writes.observer())
     }
 
     fn build(
@@ -818,7 +817,7 @@ impl ProtoPartition for EmuProtoPartition {
             }
         }
         let control = Arc::new(Control::new(self.architectural_apic, &self.apic_ids));
-        let ram = Arc::new(PartitionMemory::with_write_watch(
+        let ram = Arc::new(PartitionMemory::with_write_notifications(
             &self.writes,
             ram_ranges
                 .iter()
@@ -829,7 +828,6 @@ impl ProtoPartition for EmuProtoPartition {
             caps: self.caps.clone(),
             control: control.clone(),
             ram: ram.clone(),
-            writes: self.writes.clone(),
         };
         #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
         let block_store = self.chaining.then(|| {
@@ -904,8 +902,8 @@ impl EmuPartition {
     }
 
     #[cfg(test)]
-    pub(crate) fn write_tracker(&self) -> guestmem::WriteTracker {
-        self.writes.tracker()
+    pub(crate) fn write_observer(&self) -> Arc<dyn guestmem::WriteObserver> {
+        self.ram.write_observer()
     }
 
     /// Captures physical code after stopping VPs and publishing write observation.
@@ -1047,13 +1045,15 @@ impl PartitionMemoryMap for EmuPartition {
     ) -> anyhow::Result<()> {
         // SAFETY: the caller keeps the backing valid until unmap completes.
         unsafe { self.ram.map_range(data, size, addr, writable, exec) }?;
-        self.writes.tracker().notify_write(addr, size)?;
+        self.ram
+            .partition()
+            .external_write(addr..addr + size as u64);
         Ok(())
     }
 
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
         self.ram.unmap_range(addr, size)?;
-        self.writes.tracker().notify_write(addr, size as usize)?;
+        self.ram.partition().external_write(addr..addr + size);
         Ok(())
     }
 

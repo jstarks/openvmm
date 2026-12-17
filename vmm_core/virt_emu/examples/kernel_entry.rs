@@ -16,7 +16,7 @@ mod native {
     use futures::task::AtomicWaker;
     use guestmem::GuestMemory;
     use guestmem::GuestMemoryAccess;
-    use guestmem::WriteTracker;
+    use guestmem::WriteNotifier;
     use hvdef::Vtl;
     use loader::linux::AcpiTables;
     use loader::linux::InitrdAddressType;
@@ -125,7 +125,7 @@ mod native {
 
     struct DeviceBacking {
         mapping: Arc<sparse_mmap::SparseMapping>,
-        tracker: WriteTracker,
+        notifier: WriteNotifier,
     }
 
     // SAFETY: the owned reservation remains stable throughout this view's lifetime.
@@ -140,8 +140,8 @@ mod native {
             self.mapping.len() as u64
         }
 
-        fn write_tracker(&self) -> Option<WriteTracker> {
-            Some(self.tracker.clone())
+        fn write_notifier(&self) -> Option<WriteNotifier> {
+            Some(self.notifier.clone())
         }
     }
 
@@ -1304,9 +1304,12 @@ mod native {
             "kernel-device-view",
             DeviceBacking {
                 mapping: backing.clone(),
-                tracker: proto
-                    .memory_write_tracker()
-                    .context("missing emulator write tracker")?,
+                notifier: WriteNotifier::new(
+                    0..RAM,
+                    proto
+                        .memory_write_observer()
+                        .context("missing emulator write observer")?,
+                )?,
             },
         );
         let (partition, mut binders) = proto.build(PartitionConfig {

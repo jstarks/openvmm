@@ -68,8 +68,10 @@
 //!
 //! # Optional features
 //!
-//! The `write-observation` feature enables local write tracking and forwards that
-//! feature to guestmem. It is disabled by default.
+//! The `write-observation` feature lets a local memory manager report writes,
+//! mapping changes, and discarded pages to a `guestmem` observer. It enables
+//! the matching `guestmem` feature and is off by default. Observation does not
+//! stop native VPs, track their stores, or keep a mapping alive.
 
 // UNSAFETY: Mapping guest and device memory and implementing raw memory access traits.
 #![expect(unsafe_code)]
@@ -124,9 +126,10 @@ pub enum MemoryObservationError {
     /// Fault-driven host access is not supported.
     #[error("write observation does not support fault-driven host access")]
     HostAccess,
-    /// The mapper reservation exceeds the observer's translated address space.
-    #[error("write observer address space does not cover the mapper reservation")]
-    AddressOverflow,
+    /// The fixed notification bitmap could not be created.
+    #[cfg(feature = "write-observation")]
+    #[error("creating write notification bitmap")]
+    Bitmap(#[source] guestmem::WriteNotifierError),
     /// The callback cannot be serialized or installed in a secondary mapper.
     #[error("write observation requires the original cached local mapper")]
     SecondaryMapper,

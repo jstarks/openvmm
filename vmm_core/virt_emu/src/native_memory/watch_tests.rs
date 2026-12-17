@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::write_watch::WriteWatch;
+use crate::write_notifications::WriteNotifications;
 use sparse_mmap::SparseMapping;
 use test_with_tracing::test;
 
@@ -14,8 +14,10 @@ struct Memory {
 fn fixture(start: u64, size: usize, committed: usize) -> Memory {
     let backing = SparseMapping::new(size).unwrap();
     backing.alloc(0, committed).unwrap();
-    let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
+    let writes = WriteNotifications::default();
+    let _notifier =
+        guestmem::WriteNotifier::new(0..start + size as u64, writes.observer()).unwrap();
+    let partition = PartitionMemory::with_write_notifications(&writes, vec![0..u64::MAX]);
     // SAFETY: the owned reservation outlives all leases and mappings.
     unsafe { partition.map_range(backing.as_ptr().cast(), size, start, true, true) }.unwrap();
     Memory { partition, backing }

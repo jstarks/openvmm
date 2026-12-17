@@ -3,9 +3,10 @@
 
 //! Interfaces to read and write guest memory.
 //!
-//! The optional `write-observation` feature enables registered-page write
-//! notifications independently of the `bitmap` permission-checking feature.
-//! It is disabled by default.
+//! Enable `write-observation` for one-shot notifications on armed pages.
+//! The backing owner manages its watches; guestmem only consumes notification
+//! bits after writes. This is independent of permission bitmaps and adds no
+//! observation work to reads.
 
 // UNSAFETY: This crate's whole purpose is manual memory mapping and management.
 #![expect(unsafe_code)]
@@ -14,16 +15,16 @@
 pub mod cached;
 pub mod ranges;
 #[cfg(feature = "write-observation")]
-mod write_tracker;
+mod write_notifier;
 
 #[cfg(feature = "write-observation")]
-pub use write_tracker::WriteObserver;
+pub use write_notifier::WriteBitmap;
 #[cfg(feature = "write-observation")]
-pub use write_tracker::WriteRegistration;
+pub use write_notifier::WriteNotifier;
 #[cfg(feature = "write-observation")]
-pub use write_tracker::WriteTracker;
+pub use write_notifier::WriteNotifierError;
 #[cfg(feature = "write-observation")]
-pub use write_tracker::WriteTrackerError;
+pub use write_notifier::WriteObserver;
 
 use guestmem_core::ranges::PagedRange;
 use inspect::Inspect;
@@ -228,8 +229,8 @@ pub struct NonLockable<T>(pub T);
 // forwarded unchanged, while default subranges retain this adapter.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
     #[cfg(feature = "write-observation")]
-    fn write_tracker(&self) -> Option<WriteTracker> {
-        self.0.write_tracker()
+    fn write_notifier(&self) -> Option<WriteNotifier> {
+        self.0.write_notifier()
     }
 
     fn mapping(&self) -> Option<NonNull<u8>> {
@@ -496,14 +497,17 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
         None
     }
 
-    /// Returns the external-write tracker, captured when a GuestMemory is built.
+    /// Returns the notification bitmap and callback captured at construction.
     ///
-    /// Attach observation before exposing any writable pointers or sharing
-    /// handles. This descriptor must remain stable; it cannot enable tracking
-    /// retroactively for pointers already exposed by an unobserved view.
-    /// Addresses are relative to this backing, with translation in the tracker.
+    /// Choose a notifier before exposing writable pointers or sharing handles
+    /// and keep it stable. Attaching one later cannot intercept writes through
+    /// pointers that callers already hold.
+    ///
+    /// The notifier translates backing-relative addresses into the observer's
+    /// address space. Construction panics if adding the tracker's offset to
+    /// [`Self::max_address`] exceeds its fixed bitmap extent.
     #[cfg(feature = "write-observation")]
-    fn write_tracker(&self) -> Option<WriteTracker> {
+    fn write_notifier(&self) -> Option<WriteNotifier> {
         None
     }
 
@@ -891,8 +895,8 @@ pub struct BitmapInfo {
 // SAFETY: passing through guarantees from `T`.
 unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
     #[cfg(feature = "write-observation")]
-    fn write_tracker(&self) -> Option<WriteTracker> {
-        self.as_ref().write_tracker()
+    fn write_notifier(&self) -> Option<WriteNotifier> {
+        self.as_ref().write_notifier()
     }
 
     fn mapping(&self) -> Option<NonNull<u8>> {
@@ -1022,7 +1026,7 @@ unsafe impl GuestMemoryAccess for sparse_mmap::SparseMapping {
 struct GuestMemoryAccessRange {
     base: Arc<GuestMemoryInner>,
     #[cfg(feature = "write-observation")]
-    write_tracker: Option<WriteTracker>,
+    write_notifier: Option<WriteNotifier>,
     offset: u64,
     len: u64,
     region: usize,
@@ -1062,8 +1066,8 @@ impl GuestMemoryAccessRange {
 // SAFETY: `mapping()` is guaranteed to be valid for the lifetime of the object.
 unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
     #[cfg(feature = "write-observation")]
-    fn write_tracker(&self) -> Option<WriteTracker> {
-        self.write_tracker.clone()
+    fn write_notifier(&self) -> Option<WriteNotifier> {
+        self.write_notifier.clone()
     }
 
     // A mapped subrange must not regain locking denied by its parent.
@@ -1123,8 +1127,8 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
             GuestMemoryAccessRange {
                 base: self.base.clone(),
                 #[cfg(feature = "write-observation")]
-                write_tracker: self
-                    .write_tracker
+                write_notifier: self
+                    .write_notifier
                     .as_ref()
                     .map(|tracker| tracker.with_offset(offset))
                     .transpose()
@@ -1234,8 +1238,8 @@ fn create_memory_subrange(
 ) -> Result<GuestMemory, GuestMemoryBackingError> {
     let (_memory_region, _offset_in_region, region) = base.region(offset, len)?;
     #[cfg(feature = "write-observation")]
-    let write_tracker = _memory_region
-        .write_tracker
+    let write_notifier = _memory_region
+        .write_notifier
         .as_ref()
         .map(|tracker| tracker.with_offset(_offset_in_region))
         .transpose()
@@ -1245,7 +1249,7 @@ fn create_memory_subrange(
         GuestMemoryAccessRange {
             base,
             #[cfg(feature = "write-observation")]
-            write_tracker,
+            write_notifier,
             offset,
             len,
             region,
@@ -1413,11 +1417,11 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 /// A wrapper around a `GuestMemoryAccess` that provides methods for safely
 /// reading and writing guest memory.
 ///
-/// With `write-observation`, backings with a `WriteTracker` notify after
-/// nonempty mediated write attempts intersecting registered pages, including
-/// failures that may have modified memory. Such views and their subranges
-/// disallow page locks, sharing, and raw mapping/IOVA exposure, since stores
-/// through those interfaces would bypass observation.
+/// With `write-observation`, a backing can attach a `WriteNotifier`. A nonempty
+/// write through this view that consumes an armed page bit notifies the observer
+/// after the attempt, even on failure. The view and its subranges reject page
+/// locks, sharing, and access to raw mappings or IOVAs because writes through
+/// those interfaces would bypass notification.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
 // node would be silly.
@@ -1452,7 +1456,7 @@ impl<T: ?Sized> Debug for GuestMemoryInner<T> {
 #[derive(Debug, Clone, Default)]
 struct MemoryRegion {
     #[cfg(feature = "write-observation")]
-    write_tracker: Option<WriteTracker>,
+    write_notifier: Option<WriteNotifier>,
     mapping: Option<SendPtrU8>,
     cache: Option<cached::CacheBacking>,
     #[cfg(feature = "bitmap")]
@@ -1505,18 +1509,23 @@ impl MemoryRegion {
             let bitmap_start = bitmap_info.map_or(0, |bi| bi.bit_offset);
             (bitmaps, bitmap_start)
         };
+        let len = imp.max_address();
         #[cfg(feature = "write-observation")]
-        let write_tracker = imp.write_tracker();
+        let write_notifier = imp.write_notifier().inspect(|notifier| {
+            notifier
+                .validate_end(len)
+                .expect("write notifier must cover the entire backing");
+        });
         Self {
             #[cfg(feature = "write-observation")]
-            write_tracker,
+            write_notifier,
             mapping: imp.mapping().map(SendPtrU8),
             cache: imp.cache_backing(),
             #[cfg(feature = "bitmap")]
             bitmaps,
             #[cfg(feature = "bitmap")]
             bitmap_start,
-            len: imp.max_address(),
+            len,
             base_iova: imp.base_iova(),
         }
     }
@@ -1633,6 +1642,10 @@ impl GuestMemory {
     ///
     /// `debug_name` is used to specify which guest memory is being accessed in
     /// error messages.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the backing's write tracker cannot translate its entire range.
     pub fn new(debug_name: impl Into<Arc<str>>, imp: impl GuestMemoryAccess) -> Self {
         // Install signal handlers on unix if a mapping is present.
         //
@@ -1647,7 +1660,7 @@ impl GuestMemory {
     fn new_inner(debug_name: Arc<str>, imp: impl GuestMemoryAccess, allocated: bool) -> Self {
         let regions = vec![MemoryRegion::new(&imp)];
         #[cfg(feature = "write-observation")]
-        let observed = regions[0].write_tracker.is_some();
+        let observed = regions[0].write_notifier.is_some();
         #[cfg(not(feature = "write-observation"))]
         let observed = false;
         let supports_kernel_lock = !observed && imp.supports_kernel_lock();
@@ -1686,6 +1699,10 @@ impl GuestMemory {
     /// A region's mapping cannot fully fill the region. This is necessary to
     /// avoid callers expecting to be able to access a memory range that spans
     /// two regions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a backing's write tracker cannot translate its entire range.
     pub fn new_multi_region(
         debug_name: impl Into<Arc<str>>,
         region_size: u64,
@@ -1738,7 +1755,7 @@ impl GuestMemory {
 
         imps.resize_with(region_count, || None);
         #[cfg(feature = "write-observation")]
-        let observed = regions.iter().any(|region| region.write_tracker.is_some());
+        let observed = regions.iter().any(|region| region.write_notifier.is_some());
         #[cfg(not(feature = "write-observation"))]
         let observed = false;
         let supports_kernel_lock = !observed
@@ -1893,6 +1910,30 @@ impl GuestMemory {
         })
     }
 
+    /// Arm one-shot callbacks for pages overlapping this guest-memory range.
+    ///
+    /// The backing owner must install its invalidation state before this call,
+    /// then read the bytes and check that state afterward.
+    #[cfg(feature = "write-observation")]
+    pub fn arm_write_notifications(&self, range: Range<u64>) -> Result<(), WriteNotifierError> {
+        let len = range
+            .end
+            .checked_sub(range.start)
+            .ok_or(WriteNotifierError::InvalidRange)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let (region, offset, _) = self
+            .inner
+            .region(range.start, len)
+            .map_err(|_| WriteNotifierError::OutOfRange)?;
+        let notifier = region
+            .write_notifier
+            .as_ref()
+            .ok_or(WriteNotifierError::Unobserved)?;
+        notifier.arm(offset..offset + len)
+    }
+
     /// Returns a subrange where pages from the subrange can be locked.
     pub fn lockable_subrange(
         &self,
@@ -2025,7 +2066,7 @@ impl GuestMemory {
         mut f: impl FnMut(&mut P, *mut u8) -> Result<T, trycopy::MemoryError>,
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
-        let op = |#[cfg(feature = "write-observation")] scope: Option<&cached::AccessScope>| {
+        let op = || {
             let access_type = if WRITE {
                 AccessType::Write
             } else {
@@ -2033,16 +2074,9 @@ impl GuestMemory {
             };
             let (region, offset, _) = self.inner.region(gpa, len as u64)?;
             #[cfg(feature = "write-observation")]
-            let attempt = match region.write_tracker.as_ref().filter(|_| WRITE && len != 0) {
-                Some(tracker) => {
-                    tracker
-                        .validate_end(offset + len as u64)
-                        .map_err(|err| err.into_backing_error(gpa))?;
-                    tracker
-                        .scoped(scope.expect("observed writes have an RCU scope"))
-                        .begin_write(offset, len)
-                }
-                None => write_tracker::WriteAttempt::unobserved(),
+            let attempt = match region.write_notifier.as_ref().filter(|_| WRITE && len != 0) {
+                Some(notifier) => notifier.begin_write(offset, len),
+                None => write_notifier::WriteAttempt::unobserved(),
             };
             let result = (|| {
                 let Some(mapping) = self.mapping_range(region, offset, access_type, gpa, len)?
@@ -2085,20 +2119,11 @@ impl GuestMemory {
             attempt.finish();
             result
         };
-        #[cfg(feature = "write-observation")]
-        {
-            // Observation also requires RCU without permission bitmaps.
-            if cfg!(feature = "bitmap") || WRITE {
-                cached::with_access(|scope| op(Some(scope)))
-            } else {
-                op(None)
-            }
-        }
-        #[cfg(all(feature = "bitmap", not(feature = "write-observation")))]
+        #[cfg(feature = "bitmap")]
         {
             rcu().run(op)
         }
-        #[cfg(not(any(feature = "bitmap", feature = "write-observation")))]
+        #[cfg(not(feature = "bitmap"))]
         {
             op()
         }

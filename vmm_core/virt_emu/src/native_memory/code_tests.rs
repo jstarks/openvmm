@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::write_watch::WriteWatch;
+use crate::write_notifications::WriteNotifications;
 use sparse_mmap::SparseMapping;
 use std::sync::mpsc;
 use std::thread;
@@ -12,12 +12,13 @@ use x86_system::memory::physical::Preparation;
 struct Memory {
     partition: PartitionMemory,
     backing: SparseMapping,
-    watches: WriteWatch,
+    notifier: guestmem::WriteNotifier,
 }
 
 fn fixture(committed: bool) -> Memory {
-    let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
+    let writes = WriteNotifications::default();
+    let notifier = guestmem::WriteNotifier::new(0..8192, writes.observer()).unwrap();
+    let partition = PartitionMemory::with_write_notifications(&writes, vec![0..u64::MAX]);
     let backing = SparseMapping::new(8192).unwrap();
     if committed {
         backing.alloc(0, 8192).unwrap();
@@ -27,7 +28,7 @@ fn fixture(committed: bool) -> Memory {
     Memory {
         partition,
         backing,
-        watches,
+        notifier,
     }
 }
 
@@ -59,7 +60,7 @@ fn normal_leases_share_a_domain_even_when_watches_are_added_or_renewed() {
     let first = token(&memory, 0);
     request(&memory, 4096);
     prepare(&memory);
-    memory.watches.tracker().notify_write(4096, 1).unwrap();
+    memory.notifier.notify_write(4096, 1).unwrap();
     request(&memory, 4096);
     prepare(&memory);
     assert!(first.is_valid());
@@ -67,9 +68,12 @@ fn normal_leases_share_a_domain_even_when_watches_are_added_or_renewed() {
 }
 
 #[test]
-fn partitions_sharing_a_tracker_have_distinct_code_domains() {
+fn partitions_have_distinct_code_domains() {
     let memory = fixture(true);
-    let other = PartitionMemory::with_write_watch(&memory.watches, vec![0..u64::MAX]);
+    let other = PartitionMemory::with_write_notifications(
+        &WriteNotifications::default(),
+        vec![0..u64::MAX],
+    );
     assert!(!domain(&memory.partition).same_domain(&domain(&other)));
 }
 
@@ -117,7 +121,7 @@ fn every_cpu_write_kind_and_dma_invalidates_the_whole_page() {
                     ram.atomic(4088, 8, AtomicOperation::Exchange { replacement: 9 })
                         .unwrap();
                 }
-                _ => memory.watches.tracker().notify_write(2048, 1).unwrap(),
+                _ => memory.notifier.notify_write(2048, 1).unwrap(),
             }
             assert!(!previous.is_valid());
             assert!(ram.code_token(0, 1).is_none());
@@ -129,7 +133,7 @@ fn every_cpu_write_kind_and_dma_invalidates_the_whole_page() {
         previous = fresh;
     }
     // External writes to another physical page do not invalidate this one.
-    memory.watches.tracker().notify_write(4096, 1).unwrap();
+    memory.notifier.notify_write(4096, 1).unwrap();
     assert!(previous.is_valid());
 }
 
@@ -168,9 +172,10 @@ fn queries_qualify_the_exact_physical_span_without_normalizing_aliases() {
 }
 
 #[test]
-fn discontiguous_host_spans_and_unrepresentable_page_ends_stay_fresh() {
-    let watches = WriteWatch::default();
-    let partition = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
+fn discontiguous_host_spans_stay_fresh() {
+    let writes = WriteNotifications::default();
+    let _notifier = guestmem::WriteNotifier::new(0..8192, writes.observer()).unwrap();
+    let partition = PartitionMemory::with_write_notifications(&writes, vec![0..u64::MAX]);
     let backing = SparseMapping::new(8192).unwrap();
     // SAFETY: all mappings are removed before the reserved backing is dropped.
     unsafe {
@@ -195,15 +200,6 @@ fn discontiguous_host_spans_and_unrepresentable_page_ends_stay_fresh() {
         }
     );
     partition.unmap_range(0, 4096).unwrap();
-    let last_page = u64::MAX - 4095;
-    // SAFETY: the retained reservation supports this distinct physical name.
-    unsafe { partition.map_range(backing.as_ptr().cast(), 4095, last_page, true, true) }.unwrap();
-    {
-        let access = partition.access();
-        assert!(access.ram().code_token(last_page, 1).is_none());
-    }
-    assert_eq!(partition.prepare_code_pages(), Preparation::default());
-    partition.unmap_range(last_page, 4095).unwrap();
 }
 
 #[test]
@@ -215,7 +211,7 @@ fn unmap_discards_identity_and_pending_disappearance_is_unavailable() {
     let old_domain = domain(&memory.partition);
     request(&memory, 4096);
     memory.partition.unmap_range(0, 8192).unwrap();
-    assert!(old.is_valid());
+    assert!(!old.is_valid());
     assert!(!old_domain.same_domain(&domain(&memory.partition)));
     assert_eq!(
         prepare(&memory),

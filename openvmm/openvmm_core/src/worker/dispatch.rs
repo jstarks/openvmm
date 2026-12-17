@@ -1469,7 +1469,7 @@ impl InitializedVm {
 
         #[cfg(feature = "write-observation")]
         {
-            memory_builder = memory_builder.write_tracker(proto.memory_write_tracker());
+            memory_builder = memory_builder.write_observer(proto.memory_write_observer());
         }
 
         #[cfg(all(windows, guest_is_native, feature = "virt_whp"))]

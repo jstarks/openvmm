@@ -232,6 +232,9 @@ async fn run_transport_fixture(driver: &DefaultDriver, mapped: bool, counted: bo
             nested_virt: false,
         })
         .unwrap();
+    let _notifications =
+        guestmem::WriteNotifier::new(0..SIZE as u64, proto.memory_write_observer().unwrap())
+            .unwrap();
     let (partition, mut binders) = proto
         .build(PartitionConfig {
             mem_layout: &layout,

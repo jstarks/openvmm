@@ -17,7 +17,7 @@ use x86_system::State;
 pub mod native_memory;
 
 #[cfg(any(guest_is_native, windows, target_os = "linux"))]
-pub mod write_watch;
+pub mod write_notifications;
 
 #[cfg(any(guest_is_native, windows, target_os = "linux"))]
 pub mod backend;

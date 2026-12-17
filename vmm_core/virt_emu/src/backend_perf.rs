@@ -4,7 +4,7 @@
 //! Opt-in measurement of production fast paths, with no hooks in default builds.
 
 use crate::native_memory::PartitionMemory;
-use crate::write_watch::WriteWatch;
+use crate::write_notifications::WriteNotifications;
 use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
@@ -155,8 +155,9 @@ fn mapping(operations: u64, mut control: impl FnMut(bool) -> Result<()>) -> Resu
     use strudel::PhysicalRam;
     let backing = sparse_mmap::SparseMapping::new(2 << 20)?;
     backing.alloc(0, 2 << 20)?;
-    let watches = WriteWatch::default();
-    let memory = PartitionMemory::with_write_watch(&watches, vec![0..u64::MAX]);
+    let writes = WriteNotifications::default();
+    let _notifier = guestmem::WriteNotifier::new(0..2 << 20, writes.observer())?;
+    let memory = PartitionMemory::with_write_notifications(&writes, vec![0..u64::MAX]);
     for start in [0, 1 << 20] {
         // SAFETY: the reservation outlives memory and each disjoint range.
         #[expect(
@@ -227,7 +228,9 @@ fn tlb<const KIND: u8>(
     ] {
         memory.write_plain(address, &value)?;
     }
-    let mappings = PartitionMemory::with_write_watch(&WriteWatch::default(), vec![0..u64::MAX]);
+    let writes = WriteNotifications::default();
+    let _notifier = guestmem::WriteNotifier::new(0..0x20000, writes.observer())?;
+    let mappings = PartitionMemory::with_write_notifications(&writes, vec![0..u64::MAX]);
     // SAFETY: backing remains allocated until the mappings and access lease drop.
     // UNSAFETY: Installs the benchmark's owned memory in the CPU partition view.
     #[expect(unsafe_code)]

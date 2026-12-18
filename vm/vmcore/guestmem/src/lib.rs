@@ -419,8 +419,9 @@ impl<T: ProvideShareableRegions> DynProvideShareableRegions for T {
 /// the mapping, and a slow path using the fallback functions.
 ///
 /// Fault handlers and access fallbacks may run under [`rcu()`] and must not
-/// wait for that domain's grace period. With `write-observation`, ordinary
-/// writes enter RCU even for backings without a tracker.
+/// wait for that domain's grace period. Cached accesses run under RCU, as do
+/// ordinary accesses when the permission `bitmap` feature is enabled.
+/// The `write-observation` feature does not add an RCU scope.
 ///
 /// # Safety
 ///
@@ -499,12 +500,11 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
 
     /// Returns the notification bitmap and callback captured at construction.
     ///
-    /// Choose a notifier before exposing writable pointers or sharing handles
-    /// and keep it stable. Attaching one later cannot intercept writes through
-    /// pointers that callers already hold.
+    /// Keep the notifier stable for the lifetime of this backing. Writes through
+    /// raw pointers or shared handles are not intercepted by this hook.
     ///
     /// The notifier translates backing-relative addresses into the observer's
-    /// address space. Construction panics if adding the tracker's offset to
+    /// address space. Construction panics if adding the notifier's offset to
     /// [`Self::max_address`] exceeds its fixed bitmap extent.
     #[cfg(feature = "write-observation")]
     fn write_notifier(&self) -> Option<WriteNotifier> {
@@ -1419,9 +1419,9 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 ///
 /// With `write-observation`, a backing can attach a `WriteNotifier`. A nonempty
 /// write through this view that consumes an armed page bit notifies the observer
-/// after the attempt, even on failure. The view and its subranges reject page
-/// locks, sharing, and access to raw mappings or IOVAs because writes through
-/// those interfaces would bypass notification.
+/// after the attempt, even on failure. Observed views reject page locks,
+/// sharing, raw mappings and IOVAs because these interfaces permit writes
+/// that bypass notification.
 // NOTE: this type uses `inspect(skip)`, as it end up being a dependency of
 // _many_ objects, and littering the inspect graph with references to the same
 // node would be silly.
@@ -1625,9 +1625,10 @@ pub enum MultiRegionError {
     BackingTooLarge { backing_size: u64, region_size: u64 },
 }
 
-/// The RCU domain for cached, bitmap-checked, and write-observation access.
+/// The RCU domain for cached and permission-bitmap-checked access.
 /// Backings must synchronize this domain before retiring mappings admitted
 /// through those paths. See [`GuestMemoryAccess`] for the backing contract.
+/// Write observation alone does not make ordinary accesses readers of this domain.
 ///
 /// This is currently the global domain, but this is reexported here to make
 /// calling code clearer.
@@ -1645,7 +1646,7 @@ impl GuestMemory {
     ///
     /// # Panics
     ///
-    /// Panics if the backing's write tracker cannot translate its entire range.
+    /// Panics if the backing's write notifier cannot translate its entire range.
     pub fn new(debug_name: impl Into<Arc<str>>, imp: impl GuestMemoryAccess) -> Self {
         // Install signal handlers on unix if a mapping is present.
         //
@@ -1702,7 +1703,7 @@ impl GuestMemory {
     ///
     /// # Panics
     ///
-    /// Panics if a backing's write tracker cannot translate its entire range.
+    /// Panics if a backing's write notifier cannot translate its entire range.
     pub fn new_multi_region(
         debug_name: impl Into<Arc<str>>,
         region_size: u64,
@@ -1809,10 +1810,6 @@ impl GuestMemory {
         if !self.inner.allocated {
             return Err(self);
         }
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
-            return Err(self);
-        }
         // FUTURE: consider using `Any` and `Arc::downcast` once trait upcasting is stable.
         // SAFETY: the inner implementation is guaranteed to be a `AlignedHeapMemory`.
         let inner = unsafe {
@@ -1828,10 +1825,6 @@ impl GuestMemory {
         if !self.inner.allocated {
             return None;
         }
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
-            return None;
-        }
         // FUTURE: consider using `<dyn Any>::downcast` once trait upcasting is stable.
         // SAFETY: the inner implementation is guaranteed to be a `AlignedHeapMemory`.
         let inner = unsafe { &*core::ptr::from_ref(&self.inner.imp).cast::<AlignedHeapMemory>() };
@@ -1843,10 +1836,6 @@ impl GuestMemory {
     /// buffer.
     pub fn inner_buf_mut(&mut self) -> Option<&mut [u8]> {
         if !self.inner.allocated {
-            return None;
-        }
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
             return None;
         }
         let inner = Arc::get_mut(&mut self.inner)?;
@@ -1893,10 +1882,15 @@ impl GuestMemory {
     ) -> Result<GuestMemory, GuestMemoryError> {
         self.with_op(Some((offset, len)), GuestMemoryOperation::Subrange, || {
             let allow_preemptive_locking = allow_preemptive_locking && self.supports_kernel_lock();
-            // A custom view could lock or expose memory without observation.
+            // Preserve the notifier even if a custom subrange omits it.
             #[cfg(feature = "write-observation")]
             if self.inner.observed {
-                return create_memory_subrange(self.inner.clone(), offset, len, false);
+                return create_memory_subrange(
+                    self.inner.clone(),
+                    offset,
+                    len,
+                    allow_preemptive_locking,
+                );
             }
             if let Some(guest_memory) =
                 self.inner
@@ -1947,13 +1941,9 @@ impl GuestMemory {
     /// Returns the mapping for all of guest memory.
     ///
     /// Returns `None` if there is more than one region or if the memory is not
-    /// mapped, usermode locking is unsupported, or external writes are observed.
+    /// mapped, usermode locking is unsupported, or writes are observed.
     pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
         if !self.inner.supports_user_lock {
-            return None;
-        }
-        #[cfg(feature = "write-observation")]
-        if self.inner.observed {
             return None;
         }
         if let [region] = self.inner.regions.as_slice() {
@@ -1971,6 +1961,7 @@ impl GuestMemory {
 
     /// Gets the IO address for DMAing to `gpa` from a user-mode driver not
     /// going through an IOMMU.
+    /// Returns `None` when writes are observed, since DMA bypasses notification.
     pub fn iova(&self, gpa: u64) -> Option<u64> {
         #[cfg(feature = "write-observation")]
         if self.inner.observed {
@@ -1982,6 +1973,7 @@ impl GuestMemory {
 
     /// Returns a sharing object if this memory supports
     /// file-based sharing. See [`GuestMemorySharing`].
+    /// Returns `None` when writes are observed, since shared writes bypass notification.
     pub fn sharing(&self) -> Option<GuestMemorySharing> {
         #[cfg(feature = "write-observation")]
         if self.inner.observed {
@@ -2073,11 +2065,6 @@ impl GuestMemory {
                 AccessType::Read
             };
             let (region, offset, _) = self.inner.region(gpa, len as u64)?;
-            #[cfg(feature = "write-observation")]
-            let attempt = match region.write_notifier.as_ref().filter(|_| WRITE && len != 0) {
-                Some(notifier) => notifier.begin_write(offset, len),
-                None => write_notifier::WriteAttempt::unobserved(),
-            };
             let result = (|| {
                 let Some(mapping) = self.mapping_range(region, offset, access_type, gpa, len)?
                 else {
@@ -2116,7 +2103,9 @@ impl GuestMemory {
                 }
             })();
             #[cfg(feature = "write-observation")]
-            attempt.finish();
+            if WRITE && let Some(notifier) = &region.write_notifier {
+                notifier.notify_write_in_range(offset, len);
+            }
             result
         };
         #[cfg(feature = "bitmap")]

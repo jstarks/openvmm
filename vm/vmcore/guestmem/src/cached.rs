@@ -234,8 +234,7 @@ impl GuestMemory {
                 .region(gpa, len as u64)
                 .ok()
                 .and_then(|(region, offset, index)| {
-                    let cache = region.cache.as_ref()?;
-                    Some(CachedRangeBacking {
+                    region.cache.as_ref().map(|cache| CachedRangeBacking {
                         invalidation: cache.invalidation.clone(),
                         region: index,
                         offset,
@@ -360,12 +359,11 @@ pub struct CachedAccess<'a> {
 impl CachedAccess<'_> {
     #[cfg(feature = "write-observation")]
     #[inline]
-    fn write_attempt(&self, offset: usize, len: usize) -> crate::write_notifier::WriteAttempt<'_> {
-        match self.write_observation.filter(|_| len != 0) {
-            // MemoryRegion checked that the tracker can translate the whole
+    fn notify_write(&self, offset: usize, len: usize) {
+        if let Some((notifier, base)) = self.write_observation {
+            // MemoryRegion checked that the notifier can translate the whole
             // backing. range() confined this write to the cached part of it.
-            Some((notifier, base)) => notifier.begin_write(base + offset as u64, len),
-            None => crate::write_notifier::WriteAttempt::unobserved(),
+            notifier.notify_write_in_range(base + offset as u64, len);
         }
     }
 
@@ -420,15 +418,13 @@ impl CachedAccess<'_> {
     ) -> Result<(), GuestMemoryError> {
         let (gpa, offset) = self.range(offset, size_of::<T>(), GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
-            #[cfg(feature = "write-observation")]
-            let attempt = self.write_attempt(offset, size_of::<T>());
             // SAFETY: the range is checked and the scoped pointer was admitted.
             let result = unsafe {
                 trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value)
             }
             .map_err(|fault| self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault));
             #[cfg(feature = "write-observation")]
-            attempt.finish();
+            self.notify_write(offset, size_of::<T>());
             result
         } else {
             self.memory.write_plain(gpa, value)
@@ -455,14 +451,12 @@ impl CachedAccess<'_> {
         let len = src.len();
         let (gpa, offset) = self.range(offset, len, GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
-            #[cfg(feature = "write-observation")]
-            let attempt = self.write_attempt(offset, len);
             // SAFETY: both buffers cover src.len() bytes.
             let result =
                 unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
                     .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault));
             #[cfg(feature = "write-observation")]
-            attempt.finish();
+            self.notify_write(offset, len);
             result
         } else {
             self.memory.write_at(gpa, src)
@@ -575,6 +569,13 @@ mod tests {
             writes: parking_lot::Mutex<Vec<(std::ops::Range<u64>, Vec<u8>)>>,
         }
         impl crate::WriteObserver for Observer {
+            fn write_bitmap(
+                &self,
+                range: std::ops::Range<u64>,
+            ) -> Result<crate::WriteBitmap, crate::WriteNotifierError> {
+                crate::WriteBitmap::new(range)
+            }
+
             fn notify_write(&self, range: std::ops::Range<u64>) {
                 let mut bytes = vec![0; (range.end - range.start) as usize];
                 self.memory.read_at(range.start, &mut bytes).unwrap();

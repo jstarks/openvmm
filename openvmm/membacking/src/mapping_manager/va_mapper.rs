@@ -54,7 +54,6 @@ use super::manager::MappingParams;
 use super::manager::MappingRequest;
 use super::manager::MemoryPolicy;
 use super::ram_plug_state::RamPlugState;
-use crate::MemoryObservationError;
 use crate::RemoteProcess;
 use crate::write_observation::WriteObservation;
 use crate::write_observation::WriteObserverConfig;
@@ -683,11 +682,12 @@ impl MapperTask {
                         cursor = part.end();
                     }
                     drop(mappings);
-                    self.inner.observation.modify(range, || {
-                        self.inner
-                            .mapping
-                            .decommit(range.start() as usize, range.len() as usize)
-                    })?;
+                    let result = self
+                        .inner
+                        .mapping
+                        .decommit(range.start() as usize, range.len() as usize);
+                    self.inner.observation.notify_mapping_change(range);
+                    result?;
                     Ok::<_, anyhow::Error>(())
                 }),
                 MapperRequest::Unmap(rpc) => {
@@ -1156,8 +1156,13 @@ impl MapperTask {
 
 #[derive(Debug, Error)]
 pub enum VaMapperError {
-    #[error(transparent)]
-    WriteObservation(#[from] MemoryObservationError),
+    #[cfg(feature = "write-observation")]
+    #[error("creating write notification bitmap")]
+    WriteObservation(#[source] guestmem::WriteNotifierError),
+    #[error("write observation requires the original local mapper")]
+    WriteObserverUnavailable,
+    #[error("write observation does not support access that bypasses notifications")]
+    UntrackedWriteAccess,
     #[error("failed to communicate with the memory manager")]
     MemoryManagerGone(#[source] RpcError),
     #[error("failed to register mapper")]
@@ -1294,16 +1299,6 @@ impl VaMapper {
             supports_locking,
             supports_reclaim,
         } = config;
-        if observation.is_observed()
-            && (!eager
-                || remote_process.is_some()
-                || role
-                    != (MapperRole::Primary {
-                        supports_memory_fault_resolution: false,
-                    }))
-        {
-            return Err(MemoryObservationError::SecondaryMapper.into());
-        }
         // Soft large pages apply only to the primary mapper, and only when the
         // partition resolves faults; `supports_memory_fault_resolution` rides on
         // the `Primary` variant.
@@ -1417,8 +1412,8 @@ impl VaMapper {
         self.inner.mappings.install_host_access(host_access);
     }
 
-    pub(crate) fn modify_backing<T>(&self, range: MemoryRange, during: impl FnOnce() -> T) -> T {
-        self.inner.observation.modify(range, during)
+    pub(crate) fn notify_backing_change(&self, range: MemoryRange) {
+        self.inner.observation.notify_mapping_change(range);
     }
 
     /// Returns the length of the VA reservation in bytes.

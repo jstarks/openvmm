@@ -5,10 +5,10 @@
 //! [`GuestMemoryManager`](super::GuestMemoryManager).
 
 use super::DEVICE_PRIORITY;
-use crate::MemoryObservationError;
 use crate::mapping_manager::Mappable;
 use crate::mapping_manager::MappingBacking;
 use crate::mapping_manager::MemoryPolicy;
+use crate::mapping_manager::VaMapperError;
 use crate::region_manager::MapParams;
 use crate::region_manager::RegionHandle;
 use crate::region_manager::RegionManagerClient;
@@ -47,7 +47,7 @@ impl MemoryMapper for DeviceMemoryMapper {
         if self.observed {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                MemoryObservationError::DeviceMemory,
+                VaMapperError::UntrackedWriteAccess,
             ));
         }
         let region = Arc::new(DeviceMemoryRegion {

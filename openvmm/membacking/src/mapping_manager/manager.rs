@@ -13,7 +13,6 @@ use super::va_mapper::MapperRole;
 use super::va_mapper::VaMapper;
 use super::va_mapper::VaMapperConfig;
 use super::va_mapper::VaMapperError;
-use crate::MemoryObservationError;
 use crate::RamError;
 use crate::RemoteProcess;
 use crate::region_manager::MappingType;
@@ -81,9 +80,6 @@ impl MappingManager {
         config: MappingManagerConfig,
         observation: WriteObserverConfig,
     ) -> Result<(Self, Arc<VaMapper>), VaMapperError> {
-        if observation.is_observed() && config.supports_memory_fault_resolution {
-            return Err(MemoryObservationError::FaultResolution.into());
-        }
         let this = Self::new_bare(
             spawn,
             max_addr,
@@ -181,8 +177,8 @@ pub struct MappingManagerClient {
     supports_reclaim: bool,
     /// Resolves reader faults independently while structural updates await RCU.
     fault_send: mesh::Sender<(MapperId, MemoryRange)>,
-    // The callback stays in the owning process. Send this flag over mesh so
-    // a remote client cannot create a mapper without the callback.
+    // The callback stays in the owning process. GuestMemory clients must not
+    // silently create an unobserved local mapper after crossing mesh.
     observed: bool,
 }
 
@@ -267,8 +263,8 @@ impl MappingManagerClient {
             .await
     }
 
-    /// Find the primary mapper before entering RCU. If observation is required
-    /// and the local cache has no such mapper, reject the write.
+    /// Retain the notifying mapper before mutating the backing. If observation
+    /// is required and the local cache has no such mapper, reject the write.
     pub(crate) async fn modify_backing<T>(
         &self,
         range: MemoryRange,
@@ -278,7 +274,9 @@ impl MappingManagerClient {
             return Ok(during());
         }
         let mapper = self.new_mapper(true).await?;
-        Ok(mapper.modify_backing(range, during))
+        let result = during();
+        mapper.notify_backing_change(range);
+        Ok(result)
     }
 
     pub(crate) fn is_observed(&self) -> bool {
@@ -294,7 +292,7 @@ impl MappingManagerClient {
         let mapper = MAPPER_CACHE
             .get_or_insert_with(&self.id, async {
                 if self.observed && !observation.is_observed() {
-                    return Err(MemoryObservationError::SecondaryMapper.into());
+                    return Err(VaMapperError::WriteObserverUnavailable);
                 }
                 VaMapper::new(
                     self.req_send.clone(),
@@ -339,9 +337,6 @@ impl MappingManagerClient {
         &self,
         process: RemoteProcess,
     ) -> Result<Arc<VaMapper>, VaMapperError> {
-        if self.observed {
-            return Err(MemoryObservationError::SecondaryMapper.into());
-        }
         Ok(Arc::new(
             VaMapper::new(
                 self.req_send.clone(),
@@ -1240,10 +1235,16 @@ mod tests {
         assert!(client.observed);
         assert!(matches!(
             client.new_mapper(true).await,
-            Err(VaMapperError::WriteObservation(
-                MemoryObservationError::SecondaryMapper
-            ))
+            Err(VaMapperError::WriteObserverUnavailable)
         ));
+        let mut mutated = false;
+        assert!(matches!(
+            client
+                .modify_backing(MemoryRange::new(0..4096), || mutated = true)
+                .await,
+            Err(VaMapperError::WriteObserverUnavailable)
+        ));
+        assert!(!mutated);
     }
 
     #[cfg(feature = "write-observation")]
@@ -1255,6 +1256,13 @@ mod tests {
         async fn test_observed_mapper_client_stays_local_after_serialization(spawn: impl Spawn) {
             struct Observer;
             impl guestmem::WriteObserver for Observer {
+                fn write_bitmap(
+                    &self,
+                    range: std::ops::Range<u64>,
+                ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                    guestmem::WriteBitmap::new(range)
+                }
+
                 fn notify_write(&self, _: std::ops::Range<u64>) {}
             }
 
@@ -1291,18 +1299,73 @@ mod tests {
             for eager in [false, true] {
                 assert!(matches!(
                     uncached.new_mapper(eager).await,
-                    Err(VaMapperError::WriteObservation(
-                        MemoryObservationError::SecondaryMapper
-                    ))
+                    Err(VaMapperError::WriteObserverUnavailable)
                 ));
             }
             drop(primary);
             assert!(matches!(
                 client.new_mapper(false).await,
-                Err(VaMapperError::WriteObservation(
-                    MemoryObservationError::SecondaryMapper
-                ))
+                Err(VaMapperError::WriteObserverUnavailable)
             ));
+        }
+
+        #[pal_async::async_test]
+        async fn test_observed_raw_backing_mutations_notify_after_results(spawn: impl Spawn) {
+            #[derive(Default)]
+            struct Observer(parking_lot::Mutex<Vec<std::ops::Range<u64>>>);
+            impl guestmem::WriteObserver for Observer {
+                fn write_bitmap(
+                    &self,
+                    range: std::ops::Range<u64>,
+                ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                    guestmem::WriteBitmap::new(range)
+                }
+                fn notify_write(&self, range: std::ops::Range<u64>) {
+                    self.0.lock().push(range);
+                }
+            }
+            let observer = Arc::new(Observer::default());
+            let (manager, primary) = MappingManager::new(
+                &spawn,
+                4096,
+                None,
+                MappingManagerConfig {
+                    supports_memory_fault_resolution: true,
+                    supports_locking: true,
+                    supports_reclaim: false,
+                },
+                WriteObserverConfig::new(Some(observer.clone())),
+            )
+            .await
+            .unwrap();
+            let range = MemoryRange::new(0..4096);
+            let notifier = primary.write_notifier().unwrap();
+            notifier.arm(range.into()).unwrap();
+            let result = manager
+                .client()
+                .modify_backing(range, || Err::<(), _>("partial failure"))
+                .await
+                .unwrap();
+            assert_eq!(result, Err("partial failure"));
+            assert_eq!(*observer.0.lock(), [0..4096]);
+            observer.0.lock().clear();
+
+            let client = manager.client().clone();
+            let (started, writing) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(move || {
+                    futures::executor::block_on(client.modify_backing(range, || {
+                        started.send(()).unwrap();
+                        resume.recv_timeout(Duration::from_secs(3)).unwrap();
+                    }))
+                });
+                writing.recv_timeout(Duration::from_secs(3)).unwrap();
+                notifier.arm(range.into()).unwrap();
+                release.send(()).unwrap();
+                writer.join().unwrap().unwrap();
+            });
+            assert_eq!(*observer.0.lock(), [0..4096]);
         }
 
         #[pal_async::async_test]
@@ -1310,6 +1373,13 @@ mod tests {
             #[derive(Default)]
             struct Observer(parking_lot::Mutex<Vec<std::ops::Range<u64>>>);
             impl guestmem::WriteObserver for Observer {
+                fn write_bitmap(
+                    &self,
+                    range: std::ops::Range<u64>,
+                ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                    guestmem::WriteBitmap::new(range)
+                }
+
                 fn notify_write(&self, range: std::ops::Range<u64>) {
                     self.0.lock().push(range);
                 }
@@ -1376,6 +1446,13 @@ mod tests {
             #[derive(Default)]
             struct Observer(parking_lot::Mutex<Vec<std::ops::Range<u64>>>);
             impl guestmem::WriteObserver for Observer {
+                fn write_bitmap(
+                    &self,
+                    range: std::ops::Range<u64>,
+                ) -> Result<guestmem::WriteBitmap, guestmem::WriteNotifierError> {
+                    guestmem::WriteBitmap::new(range)
+                }
+
                 fn notify_write(&self, range: std::ops::Range<u64>) {
                     self.0.lock().push(range);
                 }

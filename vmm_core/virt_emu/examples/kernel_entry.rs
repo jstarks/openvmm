@@ -1105,10 +1105,7 @@ mod native {
             .context("missing pre-reset mapping projection")?;
         let option = args.next();
         let mut native_jit = option.as_deref() == Some(std::ffi::OsStr::new("--native-jit"));
-        let slow_time = option.as_deref() == Some(std::ffi::OsStr::new("--probe-apic-slow"));
-        let probe_apic =
-            slow_time || option.as_deref() == Some(std::ffi::OsStr::new("--probe-apic"));
-        let clock_slowdown = std::num::NonZeroU16::new(if slow_time { 10 } else { 1 }).unwrap();
+        let probe_apic = option.as_deref() == Some(std::ffi::OsStr::new("--probe-apic"));
         let pm_stalls = option.as_deref() == Some(std::ffi::OsStr::new("--probe-pm-stalls"));
         let loader_inputs = option.as_deref() == Some(std::ffi::OsStr::new("--loader-inputs"));
         let probe = match option {
@@ -1280,8 +1277,7 @@ mod native {
         let layout = MemoryLayout::new(RAM, &[], &[], &[], None)?;
         let backing = Arc::new(sparse_mmap::SparseMapping::new(usize::try_from(RAM)?)?);
         backing.alloc(0, usize::try_from(RAM)?)?;
-        let keeper =
-            VmTimeKeeper::new_with_slowdown(&driver, VmTime::from_100ns(0), clock_slowdown);
+        let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
         let time = keeper.builder().build(&driver).await?;
         let mut hypervisor = EmuHypervisor;
         let config = ProtoPartitionConfig {
@@ -1874,7 +1870,7 @@ mod native {
                         "stop":failure.to_string(),"stop_debug":format!("{failure:?}"),
                         "target":probe_target,"rip":registers.rip,"registers":format!("{registers:?}"),
                         "transport_error":false,"retired":null,"delivered":null,
-                        "seconds":seconds,"counters_gated":counters_gated,"clock_slowdown":clock_slowdown.get(),
+                        "seconds":seconds,"counters_gated":counters_gated,
                     })
                 );
                 return Ok(());
@@ -2044,7 +2040,7 @@ mod native {
                     "jit":jit_json(&vp,native_jit,progress.retired)?,
                     "counters_gated":counters_gated,
                     "execution_profile":execution_profile,
-                    "clock_slowdown":clock_slowdown.get(),"svm_enabled":svm_enabled,"nrips":svm_enabled && !no_nrips,
+                    "svm_enabled":svm_enabled,"nrips":svm_enabled && !no_nrips,
                     "npt":svm_enabled && !shadow_paging,
                     "rip":registers.rip,"cr2":registers.cr2,"registers":format!("{registers:?}"),
                     "kernel_image_bytes":encoding,

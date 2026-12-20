@@ -8,6 +8,8 @@ use mesh::MeshPayload;
 use pci_resources::ResolvePciDeviceHandleParams;
 use pci_resources::ResolvedPciDevice;
 use std::convert::Infallible;
+use std::task::Context;
+use std::task::Poll;
 use strudel_snp_firmware::Firmware;
 use strudel_snp_firmware::Memory;
 use vm_resource::AsyncResolveResource;
@@ -57,19 +59,35 @@ struct StrudelBackend {
 }
 
 impl ::psp::CommandBackend for StrudelBackend {
-    fn execute(&mut self, command: u32, address: u64) -> Option<u16> {
-        let status = self.firmware.execute(command, address, &self.ram).ok()?;
+    fn poll_execute(&mut self, cx: &mut Context<'_>, command: u32, address: u64) -> Poll<u16> {
+        let Ok(status) = self
+            .firmware
+            .execute(command, address, &self.ram, cx.waker())
+        else {
+            return Poll::Pending;
+        };
         tracing::trace!(command, address, status, rmp = ?self.ram.rmp_domain().layout(), "PSP command completed");
         if status != 0 {
             tracing::debug!(command, status, "PSP command rejected");
         }
-        Some(status)
+        Poll::Ready(status)
     }
 
-    fn poll_ring(&mut self, control: u32, tail: u32) -> Option<::psp::RingProgress> {
-        let Some(progress) = self.firmware.poll_ring(control, tail, &self.ram).ok()? else {
+    fn poll_ring(
+        &mut self,
+        cx: &mut Context<'_>,
+        control: u32,
+        tail: u32,
+    ) -> Poll<::psp::RingProgress> {
+        let Ok(progress) = self
+            .firmware
+            .poll_ring(control, tail, &self.ram, cx.waker())
+        else {
+            return Poll::Pending;
+        };
+        let Some(progress) = progress else {
             tracing::error!("PSP transport polled an unconfigured firmware ring");
-            return Some(::psp::RingProgress {
+            return Poll::Ready(::psp::RingProgress {
                 control: (1 << 31) | 0x1f,
                 head: 0,
                 in_ring_mode: false,
@@ -78,7 +96,7 @@ impl ::psp::CommandBackend for StrudelBackend {
             });
         };
         tracing::trace!(control, tail, ?progress, "PSP ring progress");
-        Some(::psp::RingProgress {
+        Poll::Ready(::psp::RingProgress {
             control: progress.control,
             head: progress.head,
             in_ring_mode: progress.in_ring_mode,

@@ -472,10 +472,10 @@ virt = { path = "vmm_core/virt" }
 virt_hvf = { path = "vmm_core/virt_hvf" }
 virt_kvm = { path = "vmm_core/virt_kvm" }
 virt_emu = { path = "vmm_core/virt_emu" }
-x86_system = { package = "strudel-core", git = "https://github.com/jstarks/strudel.git", rev = "d2f0bd3e7a84689bea043bf6259eff88fde35381" }
-x86_decode = { package = "strudel-decode", git = "https://github.com/jstarks/strudel.git", rev = "d2f0bd3e7a84689bea043bf6259eff88fde35381" }
-strudel = { git = "https://github.com/jstarks/strudel.git", rev = "d2f0bd3e7a84689bea043bf6259eff88fde35381" }
-strudel-snp-firmware = { git = "https://github.com/jstarks/strudel.git", rev = "d2f0bd3e7a84689bea043bf6259eff88fde35381" }
+x86_system = { package = "strudel-core", git = "https://github.com/jstarks/strudel.git", rev = "8c9c00dbf321a9e2143da6bec499bd25469d77c7" }
+x86_decode = { package = "strudel-decode", git = "https://github.com/jstarks/strudel.git", rev = "8c9c00dbf321a9e2143da6bec499bd25469d77c7" }
+strudel = { git = "https://github.com/jstarks/strudel.git", rev = "8c9c00dbf321a9e2143da6bec499bd25469d77c7" }
+strudel-snp-firmware = { git = "https://github.com/jstarks/strudel.git", rev = "8c9c00dbf321a9e2143da6bec499bd25469d77c7" }
 virt_mshv = { path = "vmm_core/virt_mshv" }
 virt_support_aarch64emu = { path = "vmm_core/virt_support_aarch64emu" }
 virt_support_apic = { path = "vmm_core/virt_support_apic" }

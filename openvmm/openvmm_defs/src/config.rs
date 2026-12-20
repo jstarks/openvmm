@@ -595,6 +595,17 @@ pub struct HypervisorConfig {
     /// rejects it rather than silently ignoring it (see
     /// `virt::Hypervisor::recognizes_nested_virt`).
     pub nested_virt: bool,
+    /// Opt in to the Strudel PSP's platform services.
+    pub strudel_psp: Option<StrudelPspMode>,
+}
+
+/// Platform services supplied to a Strudel PSP backend.
+#[derive(Clone, Copy, Debug, MeshPayload)]
+pub enum StrudelPspMode {
+    /// Supply system physical memory without a preconfigured RMP.
+    Mailbox,
+    /// Supply system physical memory and reserve the SNP bootstrap RMP.
+    SnpBootstrap,
 }
 
 #[derive(Debug, MeshPayload)]

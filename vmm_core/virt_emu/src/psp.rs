@@ -3,10 +3,11 @@
 
 //! Strudel backend for the AMD PSP PCI mailbox.
 
+use ::psp::CommandBackend;
+use ::psp::resources::PspBackendKind;
+use ::psp::resources::ResolvedPspBackend;
 use guestmem::GuestMemory;
 use mesh::MeshPayload;
-use pci_resources::ResolvePciDeviceHandleParams;
-use pci_resources::ResolvedPciDevice;
 use std::convert::Infallible;
 use std::task::Context;
 use std::task::Poll;
@@ -15,11 +16,9 @@ use strudel_snp_firmware::Memory;
 use vm_resource::AsyncResolveResource;
 use vm_resource::IntoResource;
 use vm_resource::PlatformResource;
-use vm_resource::ResolveError;
 use vm_resource::ResourceId;
 use vm_resource::ResourceResolver;
 use vm_resource::declare_static_async_resolver;
-use vm_resource::kind::PciDeviceHandleKind;
 use x86_system::arch::snp::RmpLayout;
 use x86_system::memory::physical::RmpDomain;
 
@@ -58,7 +57,7 @@ struct StrudelBackend {
     ram: PhysicalMemory,
 }
 
-impl ::psp::CommandBackend for StrudelBackend {
+impl CommandBackend for StrudelBackend {
     fn poll_execute(&mut self, cx: &mut Context<'_>, command: u32, address: u64) -> Poll<u16> {
         let Ok(status) = self
             .firmware
@@ -112,31 +111,20 @@ impl ::psp::CommandBackend for StrudelBackend {
     }
 }
 
-/// Resource handle for the prototype PSP endpoint.
+/// Resource handle for the Strudel PSP command provider.
 #[derive(MeshPayload)]
-pub struct PspHandle;
+pub struct StrudelPspBackendHandle;
 
-/// Resource handle for an experimental SNP platform bootstrap.
-#[derive(MeshPayload)]
-pub struct PspSnpBootstrapHandle {
-    /// Partition RAM size selecting the shared experimental RMP layout.
-    pub memory_size: u64,
-}
-
-impl ResourceId<PciDeviceHandleKind> for PspHandle {
-    const ID: &'static str = pci_resources::STRUDEL_PSP_RESOURCE_ID;
-}
-
-impl ResourceId<PciDeviceHandleKind> for PspSnpBootstrapHandle {
-    const ID: &'static str = pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID;
+impl ResourceId<PspBackendKind> for StrudelPspBackendHandle {
+    const ID: &'static str = "strudel";
 }
 
 pub use pci_resources::SNP_BOOTSTRAP_RMP_BASE;
 pub use pci_resources::SNP_BOOTSTRAP_RMP_END;
 pub use pci_resources::snp_bootstrap_rmp;
 
-/// Resolves the Strudel PSP endpoint.
-pub struct PspResolver;
+/// Resolves the Strudel PSP command provider.
+pub struct StrudelPspBackendResolver;
 
 #[derive(Debug)]
 pub(crate) struct RmpDomainResolver(pub RmpDomain);
@@ -180,71 +168,45 @@ impl vm_resource::ResolveResource<RmpDomainKind, PlatformResource> for RmpDomain
 }
 
 declare_static_async_resolver!(
-    PspResolver,
-    (PciDeviceHandleKind, PspHandle),
-    (PciDeviceHandleKind, PspSnpBootstrapHandle),
+    StrudelPspBackendResolver,
+    (PspBackendKind, StrudelPspBackendHandle),
 );
 
 #[async_trait::async_trait]
-impl AsyncResolveResource<PciDeviceHandleKind, PspHandle> for PspResolver {
-    type Output = ResolvedPciDevice;
-    type Error = ResolveError;
-
-    async fn resolve(
-        &self,
-        resolver: &ResourceResolver,
-        _resource: PspHandle,
-        input: ResolvePciDeviceHandleParams<'_>,
-    ) -> Result<Self::Output, Self::Error> {
-        self.resolve_psp(resolver, input, None).await
-    }
-}
-
-#[async_trait::async_trait]
-impl AsyncResolveResource<PciDeviceHandleKind, PspSnpBootstrapHandle> for PspResolver {
-    type Output = ResolvedPciDevice;
+impl AsyncResolveResource<PspBackendKind, StrudelPspBackendHandle> for StrudelPspBackendResolver {
+    type Output = ResolvedPspBackend;
     type Error = anyhow::Error;
 
     async fn resolve(
         &self,
         resolver: &ResourceResolver,
-        resource: PspSnpBootstrapHandle,
-        input: ResolvePciDeviceHandleParams<'_>,
+        _resource: StrudelPspBackendHandle,
+        _input: <PspBackendKind as vm_resource::CanResolveTo<Self::Output>>::Input<'_>,
     ) -> Result<Self::Output, Self::Error> {
-        let (base, end) = snp_bootstrap_rmp(resource.memory_size)
-            .ok_or_else(|| anyhow::anyhow!("unsupported SNP bootstrap memory size"))?;
-        let rmp = RmpLayout::new(base, end - 1, resource.memory_size)
-            .map_err(|error| anyhow::anyhow!("invalid SNP bootstrap RMP: {error:?}"))?;
-        self.resolve_psp(resolver, input, Some(rmp))
-            .await
-            .map_err(Into::into)
-    }
-}
-
-impl PspResolver {
-    async fn resolve_psp(
-        &self,
-        resolver: &ResourceResolver,
-        input: ResolvePciDeviceHandleParams<'_>,
-        rmp: Option<RmpLayout>,
-    ) -> Result<ResolvedPciDevice, ResolveError> {
-        let pci_resources::PspHostMemory(ram) = resolver
+        let host = resolver
             .resolve::<pci_resources::PspHostMemoryKind, _>(PlatformResource.into_resource(), ())
             .await?;
         let domain = resolver
             .resolve::<RmpDomainKind, _>(PlatformResource.into_resource(), ())
             .await?;
+        let rmp = if let Some(size) = host.snp_bootstrap_memory_size {
+            let (base, end) = snp_bootstrap_rmp(size)
+                .ok_or_else(|| anyhow::anyhow!("unsupported SNP bootstrap memory size"))?;
+            Some(
+                RmpLayout::new(base, end - 1, size)
+                    .map_err(|error| anyhow::anyhow!("invalid SNP bootstrap RMP: {error:?}"))?,
+            )
+        } else {
+            None
+        };
         let mut chip_id = [0; 64];
         for chunk in chip_id.chunks_exact_mut(16) {
             chunk.copy_from_slice(&<[u8; 16]>::from(guid::Guid::new_random()));
         }
-        Ok(::psp::new_device(
-            input,
-            Box::new(StrudelBackend {
-                firmware: Firmware::new(rmp).with_chip_id(chip_id),
-                ram: PhysicalMemory(ram, domain),
-            }),
-        ))
+        Ok(ResolvedPspBackend(Box::new(StrudelBackend {
+            firmware: Firmware::new(rmp).with_chip_id(chip_id),
+            ram: PhysicalMemory(host.memory, domain),
+        })))
     }
 }
 

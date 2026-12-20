@@ -885,7 +885,9 @@ async fn vm_config_from_command_line(
     }
 
     #[cfg(feature = "snp-prototype")]
-    if let Some(port) = &opt.strudel_psp {
+    let strudel_psp = if let Some(port) = &opt.strudel_psp {
+        use openvmm_defs::config::StrudelPspMode;
+
         anyhow::ensure!(
             opt.hypervisor.as_deref() == Some("strudel"),
             "--strudel-psp requires --hypervisor strudel"
@@ -906,16 +908,21 @@ async fn vm_config_from_command_line(
         }
         pcie_devices.push(PcieDeviceConfig {
             port_name: port.clone(),
-            resource: if bootstrap {
-                virt_emu::psp::PspSnpBootstrapHandle {
-                    memory_size: opt.memory_size(),
-                }
-                .into_resource()
-            } else {
-                virt_emu::psp::PspHandle.into_resource()
-            },
+            resource: psp::resources::PspDeviceHandle {
+                backend: virt_emu::psp::StrudelPspBackendHandle.into_resource(),
+            }
+            .into_resource(),
         });
-    }
+        Some(if bootstrap {
+            StrudelPspMode::SnpBootstrap
+        } else {
+            StrudelPspMode::Mailbox
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "snp-prototype"))]
+    let strudel_psp = None;
     for (index, cli_cfg) in opt.pcie_remote.iter().enumerate() {
         tracing::info!(
             port_name = %cli_cfg.port_name,
@@ -2332,6 +2339,7 @@ async fn vm_config_from_command_line(
             }),
             with_isolation,
             nested_virt: opt.nested_virt,
+            strudel_psp,
         },
         disable_guest_memory_locking: opt.force_guest_memory_bounce,
         #[cfg(windows)]

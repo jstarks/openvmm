@@ -24,7 +24,13 @@ impl vm_resource::ResourceKind for PspHostMemoryKind {
 }
 
 /// PSP command buffers use system physical addresses, not PCI DMA IOVAs.
-pub struct PspHostMemory(pub guestmem::GuestMemory);
+#[derive(Clone)]
+pub struct PspHostMemory {
+    /// The L1 system physical address space.
+    pub memory: guestmem::GuestMemory,
+    /// The RAM size for the fixed SNP bootstrap profile, if requested.
+    pub snp_bootstrap_memory_size: Option<u64>,
+}
 
 impl CanResolveTo<PspHostMemory> for PspHostMemoryKind {
     type Input<'a> = ();
@@ -41,10 +47,6 @@ impl CanResolveTo<Arc<dyn iommu_common::SnpRmpLayout>> for SnpRmpLayoutKind {
     type Input<'a> = ();
 }
 
-/// PCI resource ID for the explicitly configured Strudel PSP endpoint.
-pub const STRUDEL_PSP_RESOURCE_ID: &str = "strudel_psp";
-/// PCI resource ID for PSP with the experimental SNP platform bootstrap.
-pub const STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID: &str = "strudel_snp_bootstrap";
 /// Base of the reserved RMP within the fixed 512 MiB bootstrap platform.
 pub const SNP_BOOTSTRAP_RMP_BASE: u64 = 508 << 20;
 /// Exclusive end of the reserved RMP.

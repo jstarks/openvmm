@@ -12,9 +12,10 @@ default = ["ttrpc", "grpc"]
 grpc = ["mesh_rpc/grpc"]
 otel = ["dep:otel_tracing"]
 ttrpc = []
-snp-prototype = ["dep:virt_emu"]
+snp-prototype = ["dep:psp", "dep:virt_emu"]
 
 [dependencies]
+psp = { workspace = true, optional = true }
 chipset_resources.workspace = true
 chipset_device_worker_defs.workspace = true
 crypto.workspace = true

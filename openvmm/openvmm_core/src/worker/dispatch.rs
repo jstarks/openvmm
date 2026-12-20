@@ -1712,23 +1712,26 @@ impl InitializedVm {
         let halt_vps = Arc::new(halt_vps);
 
         resolver.add_resolver(vmm_core::platform_resolvers::HaltResolver(halt_vps.clone()));
-        let snp_bootstrap = cfg
-            .pcie_devices
-            .iter()
-            .any(|device| device.resource.id() == pci_resources::STRUDEL_SNP_BOOTSTRAP_RESOURCE_ID);
-        let snp_rmp = if snp_bootstrap {
+        let snp_bootstrap = matches!(
+            cfg.hypervisor.strudel_psp,
+            Some(openvmm_defs::config::StrudelPspMode::SnpBootstrap)
+        );
+        let (snp_bootstrap_memory_size, snp_rmp) = if snp_bootstrap {
             let ram_end = mem_layout
                 .ram()
                 .iter()
                 .map(|range| range.range.end())
                 .max()
                 .context("SNP bootstrap requires RAM")?;
-            Some(
-                pci_resources::snp_bootstrap_rmp(ram_end)
-                    .context("unsupported SNP bootstrap memory size")?,
+            (
+                Some(ram_end),
+                Some(
+                    pci_resources::snp_bootstrap_rmp(ram_end)
+                        .context("unsupported SNP bootstrap memory size")?,
+                ),
             )
         } else {
-            None
+            (None, None)
         };
         let snp_rmp_provider = if snp_bootstrap {
             Some(
@@ -1743,14 +1746,12 @@ impl InitializedVm {
         } else {
             None
         };
-        if snp_bootstrap
-            || cfg
-                .pcie_devices
-                .iter()
-                .any(|device| device.resource.id() == pci_resources::STRUDEL_PSP_RESOURCE_ID)
-        {
+        if cfg.hypervisor.strudel_psp.is_some() {
             resolver.add_resolver(vmm_core::platform_resolvers::PspHostMemoryResolver(
-                gm.clone(),
+                pci_resources::PspHostMemory {
+                    memory: gm.clone(),
+                    snp_bootstrap_memory_size,
+                },
             ));
         }
         #[cfg(guest_arch = "x86_64")]

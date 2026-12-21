@@ -4,10 +4,11 @@
 //! Strudel backend for the AMD PSP PCI mailbox.
 
 use ::psp::CommandBackend;
-use ::psp::resources::PspBackendKind;
-use ::psp::resources::ResolvedPspBackend;
+use ::psp::resolver::ResolvedPspBackend;
 use guestmem::GuestMemory;
-use mesh::MeshPayload;
+use hypervisor_resources::StrudelPspBackendHandle;
+use pci_resources::snp_bootstrap_rmp;
+use psp_resources::PspBackendKind;
 use std::convert::Infallible;
 use std::task::Context;
 use std::task::Poll;
@@ -16,7 +17,6 @@ use strudel_snp_firmware::Memory;
 use vm_resource::AsyncResolveResource;
 use vm_resource::IntoResource;
 use vm_resource::PlatformResource;
-use vm_resource::ResourceId;
 use vm_resource::ResourceResolver;
 use vm_resource::declare_static_async_resolver;
 use x86_system::arch::snp::RmpLayout;
@@ -110,18 +110,6 @@ impl CommandBackend for StrudelBackend {
         }
     }
 }
-
-/// Resource handle for the Strudel PSP command provider.
-#[derive(MeshPayload)]
-pub struct StrudelPspBackendHandle;
-
-impl ResourceId<PspBackendKind> for StrudelPspBackendHandle {
-    const ID: &'static str = "strudel";
-}
-
-pub use pci_resources::SNP_BOOTSTRAP_RMP_BASE;
-pub use pci_resources::SNP_BOOTSTRAP_RMP_END;
-pub use pci_resources::snp_bootstrap_rmp;
 
 /// Resolves the Strudel PSP command provider.
 pub struct StrudelPspBackendResolver;

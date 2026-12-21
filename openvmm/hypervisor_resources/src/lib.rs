@@ -103,6 +103,14 @@ impl ResourceId<HypervisorKind> for StrudelHandle {
     const ID: &'static str = "strudel";
 }
 
+/// Handle for the Strudel PSP command provider.
+#[derive(MeshPayload)]
+pub struct StrudelPspBackendHandle;
+
+impl ResourceId<psp_resources::PspBackendKind> for StrudelPspBackendHandle {
+    const ID: &'static str = "strudel";
+}
+
 impl ResourceId<HypervisorKind> for HvfHandle {
     const ID: &'static str = "hvf";
 }

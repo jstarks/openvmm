@@ -26,6 +26,7 @@ required-features = ["perf"]
 async-trait.workspace = true
 guestmem = { workspace = true, features = ["write-observation"] }
 guid = { workspace = true, features = ["getrandom"] }
+hypervisor_resources.workspace = true
 memory_range.workspace = true
 virt = { workspace = true, features = ["write-observation"] }
 x86_system.workspace = true
@@ -33,6 +34,7 @@ strudel.workspace = true
 tracelimit.workspace = true
 strudel-snp-firmware.workspace = true
 psp.workspace = true
+psp_resources.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 pci_resources.workspace = true

@@ -1113,6 +1113,10 @@ flags:
     #[clap(long)]
     pub nested_virt: bool,
 
+    /// Attach a PSP to a PCIe port using the platform PSP backend, if available.
+    #[clap(long, value_name = "PORT", conflicts_with("pcat"))]
+    pub psp: Option<String>,
+
     /// Attach the experimental Strudel PSP mailbox to a PCIe port.
     #[cfg(feature = "snp-prototype")]
     #[clap(long, requires("nested_virt"), conflicts_with("pcat"))]

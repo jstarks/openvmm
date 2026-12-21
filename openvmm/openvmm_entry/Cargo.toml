@@ -12,10 +12,12 @@ default = ["ttrpc", "grpc"]
 grpc = ["mesh_rpc/grpc"]
 otel = ["dep:otel_tracing"]
 ttrpc = []
-snp-prototype = ["dep:psp", "dep:virt_emu"]
+snp-prototype = ["dep:hypervisor_resources", "dep:pci_resources"]
 
 [dependencies]
-psp = { workspace = true, optional = true }
+hypervisor_resources = { workspace = true, optional = true }
+pci_resources = { workspace = true, optional = true }
+psp_resources.workspace = true
 chipset_resources.workspace = true
 chipset_device_worker_defs.workspace = true
 crypto.workspace = true
@@ -30,7 +32,6 @@ openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
 otel_tracing = { workspace = true, optional = true }
 vmm_core_defs.workspace = true
-virt_emu = { workspace = true, optional = true }
 vnc_worker_defs.workspace = true
 openvmm_pcat_locator.workspace = true
 openvmm_ttrpc_vmservice.workspace = true

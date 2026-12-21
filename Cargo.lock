@@ -4002,6 +4002,7 @@ dependencies = [
  "anyhow",
  "linkme",
  "mesh",
+ "psp_resources",
  "vm_resource",
 ]
 
@@ -6419,6 +6420,7 @@ dependencies = [
  "getrandom 0.4.2",
  "guid",
  "hyperv_ic_resources",
+ "hypervisor_resources",
  "ide_resources",
  "input_core",
  "inspect",
@@ -6441,9 +6443,10 @@ dependencies = [
  "pal",
  "pal_async",
  "parking_lot",
+ "pci_resources",
  "pcie_remote_resources",
  "prost",
- "psp",
+ "psp_resources",
  "rustyline",
  "scsidisk_resources",
  "serial_16550_resources",
@@ -6469,7 +6472,6 @@ dependencies = [
  "usb_config_resources",
  "vfio_assigned_device_resources",
  "video_core",
- "virt_emu",
  "virt_whp",
  "virtio_resources",
  "vm_manifest_builder",
@@ -7579,13 +7581,21 @@ dependencies = [
  "chipset_device",
  "device_emulators",
  "inspect",
- "mesh",
  "open_enum",
  "pci_core",
  "pci_resources",
+ "psp_resources",
  "vm_resource",
  "vmcore",
  "zerocopy",
+]
+
+[[package]]
+name = "psp_resources"
+version = "0.0.0"
+dependencies = [
+ "mesh",
+ "vm_resource",
 ]
 
 [[package]]
@@ -10572,6 +10582,7 @@ dependencies = [
  "guestmem",
  "guid",
  "hvdef",
+ "hypervisor_resources",
  "inspect",
  "iommu_common",
  "loader",
@@ -10583,6 +10594,7 @@ dependencies = [
  "parking_lot",
  "pci_resources",
  "psp",
+ "psp_resources",
  "serde_json",
  "serial_16550",
  "serial_16550_resources",

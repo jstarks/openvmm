@@ -883,6 +883,15 @@ async fn vm_config_from_command_line(
             resource: config.into_resource(),
         });
     }
+    if let Some(port) = &opt.psp {
+        pcie_devices.push(PcieDeviceConfig {
+            port_name: port.clone(),
+            resource: psp_resources::PspDeviceHandle {
+                backend: vm_resource::PlatformResource.into_resource(),
+            }
+            .into_resource(),
+        });
+    }
 
     #[cfg(feature = "snp-prototype")]
     let strudel_psp = if let Some(port) = &opt.strudel_psp {
@@ -898,7 +907,7 @@ async fn vm_config_from_command_line(
         let bootstrap = false;
         if bootstrap {
             anyhow::ensure!(
-                virt_emu::psp::snp_bootstrap_rmp(opt.memory_size()).is_some()
+                pci_resources::snp_bootstrap_rmp(opt.memory_size()).is_some()
                     && opt.processors == 1
                     && (opt.kernel.0.is_some() || opt.uefi.is_some())
                     && opt.igvm.is_none()
@@ -908,8 +917,8 @@ async fn vm_config_from_command_line(
         }
         pcie_devices.push(PcieDeviceConfig {
             port_name: port.clone(),
-            resource: psp::resources::PspDeviceHandle {
-                backend: virt_emu::psp::StrudelPspBackendHandle.into_resource(),
+            resource: psp_resources::PspDeviceHandle {
+                backend: hypervisor_resources::StrudelPspBackendHandle.into_resource(),
             }
             .into_resource(),
         });
@@ -1609,7 +1618,7 @@ async fn vm_config_from_command_line(
         }
         #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
         if opt.strudel_snp_bootstrap {
-            let (base, end) = virt_emu::psp::snp_bootstrap_rmp(opt.memory_size())
+            let (base, end) = pci_resources::snp_bootstrap_rmp(opt.memory_size())
                 .context("unsupported SNP bootstrap memory size")?;
             let size = end - base;
             let _ = write!(

@@ -4,6 +4,9 @@
 //! Strudel backend for the AMD PSP PCI mailbox.
 
 use ::psp::CommandBackend;
+use ::psp::RingMemory;
+use ::psp::RingQueue;
+use ::psp::RingSetup;
 use ::psp::resolver::ResolvedPspBackend;
 use guestmem::GuestMemory;
 use psp_resources::PspBackendKind;
@@ -12,6 +15,7 @@ use std::task::Context;
 use std::task::Poll;
 use strudel_snp_firmware::Firmware;
 use strudel_snp_firmware::Memory;
+use strudel_snp_firmware::RingBuffers;
 use vm_resource::PlatformResource;
 use vm_resource::ResolveResource;
 use x86_system::arch::snp::RmpLayout;
@@ -68,42 +72,70 @@ impl CommandBackend for StrudelBackend {
         Poll::Ready(status)
     }
 
-    fn poll_ring(
+    fn poll_acquire_ring(
         &mut self,
         cx: &mut Context<'_>,
-        control: u32,
-        tail: u32,
-    ) -> Poll<::psp::RingProgress> {
-        let Ok(progress) = self
+        address: u64,
+    ) -> Poll<Result<RingSetup, u16>> {
+        let Poll::Ready(buffers) = self
             .firmware
-            .poll_ring(control, tail, &self.ram, cx.waker())
+            .poll_acquire_ring(address, &self.ram, cx.waker())
         else {
             return Poll::Pending;
         };
-        let Some(progress) = progress else {
-            tracing::error!("PSP transport polled an unconfigured firmware ring");
-            return Poll::Ready(::psp::RingProgress {
-                control: (1 << 31) | 0x1f,
-                head: 0,
-                in_ring_mode: false,
-                interrupt: true,
-                pending: false,
-            });
-        };
-        tracing::trace!(control, tail, ?progress, "PSP ring progress");
-        Poll::Ready(::psp::RingProgress {
-            control: progress.control,
-            head: progress.head,
-            in_ring_mode: progress.in_ring_mode,
-            interrupt: progress.interrupt,
-            pending: progress.pending,
-        })
+        let buffers = buffers?;
+        Poll::Ready(Ok(RingSetup {
+            low_threshold: buffers.low_threshold(),
+            high_threshold: buffers.high_threshold(),
+            interrupt_on_empty: buffers.interrupt_on_empty(),
+            memory: Box::new(StrudelRingMemory {
+                buffers,
+                ram: self.ram.clone(),
+            }),
+        }))
     }
 
     fn reset(&mut self) {
         if !self.firmware.reset() {
             tracelimit::warn_ratelimited!("PSP reset retained active SNP firmware state");
         }
+    }
+}
+
+struct StrudelRingMemory {
+    buffers: RingBuffers,
+    ram: PhysicalMemory,
+}
+
+impl RingMemory for StrudelRingMemory {
+    fn poll_read_descriptor(
+        &mut self,
+        cx: &mut Context<'_>,
+        queue: RingQueue,
+        index: u8,
+    ) -> Poll<Result<[u8; 16], u16>> {
+        self.buffers
+            .poll_read_descriptor(queue == RingQueue::High, index, &self.ram, cx.waker())
+    }
+
+    fn poll_write_status(
+        &mut self,
+        cx: &mut Context<'_>,
+        queue: RingQueue,
+        index: u8,
+        status: &[u8; 16],
+    ) -> Poll<Result<(), u16>> {
+        self.buffers.poll_write_status(
+            queue == RingQueue::High,
+            index,
+            status,
+            &self.ram,
+            cx.waker(),
+        )
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), u16>> {
+        self.buffers.poll_close(&self.ram, cx.waker())
     }
 }
 

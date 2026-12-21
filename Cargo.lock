@@ -7580,6 +7580,7 @@ dependencies = [
  "device_emulators",
  "inspect",
  "open_enum",
+ "parking_lot",
  "pci_core",
  "pci_resources",
  "psp_resources",
@@ -8833,7 +8834,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 [[package]]
 name = "strudel"
 version = "0.1.0"
-source = "git+https://github.com/jstarks/strudel.git?rev=8c9c00dbf321a9e2143da6bec499bd25469d77c7#8c9c00dbf321a9e2143da6bec499bd25469d77c7"
+source = "git+https://github.com/jstarks/strudel.git?rev=dee8e7b57408bbe4e543991befe39bebf295d128#dee8e7b57408bbe4e543991befe39bebf295d128"
 dependencies = [
  "strudel-core",
  "strudel-decode",
@@ -8842,7 +8843,7 @@ dependencies = [
 [[package]]
 name = "strudel-core"
 version = "0.1.0"
-source = "git+https://github.com/jstarks/strudel.git?rev=8c9c00dbf321a9e2143da6bec499bd25469d77c7#8c9c00dbf321a9e2143da6bec499bd25469d77c7"
+source = "git+https://github.com/jstarks/strudel.git?rev=dee8e7b57408bbe4e543991befe39bebf295d128#dee8e7b57408bbe4e543991befe39bebf295d128"
 dependencies = [
  "getrandom 0.4.2",
  "libc",
@@ -8856,7 +8857,7 @@ dependencies = [
 [[package]]
 name = "strudel-decode"
 version = "0.1.0"
-source = "git+https://github.com/jstarks/strudel.git?rev=8c9c00dbf321a9e2143da6bec499bd25469d77c7#8c9c00dbf321a9e2143da6bec499bd25469d77c7"
+source = "git+https://github.com/jstarks/strudel.git?rev=dee8e7b57408bbe4e543991befe39bebf295d128#dee8e7b57408bbe4e543991befe39bebf295d128"
 dependencies = [
  "iced-x86",
  "strudel-core",
@@ -8865,7 +8866,7 @@ dependencies = [
 [[package]]
 name = "strudel-snp-firmware"
 version = "0.1.0"
-source = "git+https://github.com/jstarks/strudel.git?rev=8c9c00dbf321a9e2143da6bec499bd25469d77c7#8c9c00dbf321a9e2143da6bec499bd25469d77c7"
+source = "git+https://github.com/jstarks/strudel.git?rev=dee8e7b57408bbe4e543991befe39bebf295d128#dee8e7b57408bbe4e543991befe39bebf295d128"
 dependencies = [
  "aes-gcm",
  "getrandom 0.4.2",

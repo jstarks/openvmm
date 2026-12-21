@@ -725,7 +725,7 @@ impl PetriVmConfigOpenVmm {
                     _ => anyhow::bail!("unsupported isolation type"),
                 },
                 nested_virt: nested_virt_enabled,
-                strudel_psp: None,
+                strudel_snp_bootstrap: false,
             },
             vmbus: if properties.no_vmbus {
                 None

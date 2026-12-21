@@ -318,6 +318,7 @@ pub struct EmuPartition {
     caps: Arc<PartitionCapabilities>,
     control: Arc<Control>,
     ram: Arc<PartitionMemory>,
+    psp_backend: Option<crate::psp::StrudelPspBackendResolver>,
 }
 
 enum CpuLifecycle {
@@ -799,23 +800,26 @@ impl ProtoPartition for EmuProtoPartition {
         if ram_ranges.is_empty() {
             return Err(Error::Profile("no RAM"));
         }
-        if self.svm.rmp_base != 0 {
+        let rmp = if self.svm.rmp_base != 0 {
             let ram_end = ram_ranges.iter().map(|range| range.end()).max().unwrap();
             let (base, end) = pci_resources::snp_bootstrap_rmp(ram_end)
                 .ok_or(Error::Profile("unsupported SNP bootstrap memory size"))?;
             self.svm.rmp_base = base;
             self.svm.rmp_end = end - 1;
-            if x86_system::arch::snp::RmpLayout::new(self.svm.rmp_base, self.svm.rmp_end, ram_end)
-                .is_err()
-                || !ram_ranges.iter().any(|range| {
-                    range.start() <= self.svm.rmp_base && range.end() > self.svm.rmp_end
-                })
+            let rmp = x86_system::arch::snp::RmpLayout::new(base, end - 1, ram_end)
+                .map_err(|_| Error::Profile("invalid SNP bootstrap RMP geometry"))?;
+            if !ram_ranges
+                .iter()
+                .any(|range| range.start() <= base && range.end() >= end)
             {
                 return Err(Error::Profile(
                     "SNP bootstrap RMP is not backed by partition RAM",
                 ));
             }
-        }
+            Some(rmp)
+        } else {
+            None
+        };
         let control = Arc::new(Control::new(self.architectural_apic, &self.apic_ids));
         let ram = Arc::new(PartitionMemory::with_write_notifications(
             &self.writes,
@@ -828,6 +832,13 @@ impl ProtoPartition for EmuProtoPartition {
             caps: self.caps.clone(),
             control: control.clone(),
             ram: ram.clone(),
+            psp_backend: self.svm.sev_probe.then(|| {
+                crate::psp::StrudelPspBackendResolver::new(
+                    config.guest_memory.clone(),
+                    ram.rmp_domain().clone(),
+                    rmp,
+                )
+            }),
         };
         #[cfg(all(feature = "native-jit", any(target_os = "linux", windows)))]
         let block_store = self.chaining.then(|| {
@@ -1004,9 +1015,9 @@ impl virt::X86Partition for EmuPartition {
 }
 impl Partition for EmuPartition {
     fn add_resource_resolvers(&self, resolver: &mut vm_resource::ResourceResolver) {
-        resolver.add_resolver::<crate::psp::RmpDomainKind, _, _, _>(crate::psp::RmpDomainResolver(
-            self.ram.rmp_domain().clone(),
-        ));
+        if let Some(backend) = &self.psp_backend {
+            resolver.add_resolver::<psp_resources::PspBackendKind, _, _, _>(backend.clone());
+        }
         resolver.add_resolver::<pci_resources::SnpRmpLayoutKind, _, _, _>(
             crate::psp::RmpDomainResolver(self.ram.rmp_domain().clone()),
         );

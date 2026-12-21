@@ -893,45 +893,25 @@ async fn vm_config_from_command_line(
         });
     }
 
-    #[cfg(feature = "snp-prototype")]
-    let strudel_psp = if let Some(port) = &opt.strudel_psp {
-        use openvmm_defs::config::StrudelPspMode;
-
+    #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
+    let strudel_snp_bootstrap = opt.strudel_snp_bootstrap;
+    #[cfg(not(all(feature = "snp-prototype", guest_arch = "x86_64")))]
+    let strudel_snp_bootstrap = false;
+    #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
+    if strudel_snp_bootstrap {
         anyhow::ensure!(
             opt.hypervisor.as_deref() == Some("strudel"),
-            "--strudel-psp requires --hypervisor strudel"
+            "--strudel-snp-bootstrap requires --hypervisor strudel"
         );
-        #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
-        let bootstrap = opt.strudel_snp_bootstrap;
-        #[cfg(not(guest_arch = "x86_64"))]
-        let bootstrap = false;
-        if bootstrap {
-            anyhow::ensure!(
-                pci_resources::snp_bootstrap_rmp(opt.memory_size()).is_some()
-                    && opt.processors == 1
-                    && (opt.kernel.0.is_some() || opt.uefi.is_some())
-                    && opt.igvm.is_none()
-                    && opt.restore_snapshot.is_none(),
-                "SNP bootstrap requires one VP, 512 MiB or 2 GiB RAM and Linux direct or UEFI boot",
-            );
-        }
-        pcie_devices.push(PcieDeviceConfig {
-            port_name: port.clone(),
-            resource: psp_resources::PspDeviceHandle {
-                backend: hypervisor_resources::StrudelPspBackendHandle.into_resource(),
-            }
-            .into_resource(),
-        });
-        Some(if bootstrap {
-            StrudelPspMode::SnpBootstrap
-        } else {
-            StrudelPspMode::Mailbox
-        })
-    } else {
-        None
-    };
-    #[cfg(not(feature = "snp-prototype"))]
-    let strudel_psp = None;
+        anyhow::ensure!(
+            pci_resources::snp_bootstrap_rmp(opt.memory_size()).is_some()
+                && opt.processors == 1
+                && (opt.kernel.0.is_some() || opt.uefi.is_some())
+                && opt.igvm.is_none()
+                && opt.restore_snapshot.is_none(),
+            "SNP bootstrap requires one VP, 512 MiB or 2 GiB RAM and Linux direct or UEFI boot",
+        );
+    }
     for (index, cli_cfg) in opt.pcie_remote.iter().enumerate() {
         tracing::info!(
             port_name = %cli_cfg.port_name,
@@ -2348,7 +2328,7 @@ async fn vm_config_from_command_line(
             }),
             with_isolation,
             nested_virt: opt.nested_virt,
-            strudel_psp,
+            strudel_snp_bootstrap,
         },
         disable_guest_memory_locking: opt.force_guest_memory_bounce,
         #[cfg(windows)]
@@ -3025,7 +3005,7 @@ async fn run_control_inner(
             openvmm_helpers::hypervisor::hypervisor_resource("strudel:snp_bootstrap")?
         }
         #[cfg(feature = "snp-prototype")]
-        Some(name) if name == "strudel" && opt.strudel_psp.is_some() => {
+        Some(name) if name == "strudel" && opt.nested_virt && opt.psp.is_some() => {
             openvmm_helpers::hypervisor::hypervisor_resource("strudel:sev_probe")?
         }
         Some(name) => openvmm_helpers::hypervisor::hypervisor_resource(name)?,

@@ -12,10 +12,9 @@ default = ["ttrpc", "grpc"]
 grpc = ["mesh_rpc/grpc"]
 otel = ["dep:otel_tracing"]
 ttrpc = []
-snp-prototype = ["dep:hypervisor_resources", "dep:pci_resources"]
+snp-prototype = ["dep:pci_resources"]
 
 [dependencies]
-hypervisor_resources = { workspace = true, optional = true }
 pci_resources = { workspace = true, optional = true }
 psp_resources.workspace = true
 chipset_resources.workspace = true

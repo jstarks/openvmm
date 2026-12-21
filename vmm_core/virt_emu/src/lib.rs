@@ -22,7 +22,7 @@ pub mod write_notifications;
 #[cfg(any(guest_is_native, windows, target_os = "linux"))]
 pub mod backend;
 
-pub mod psp;
+mod psp;
 
 #[cfg(all(test, any(guest_is_native, windows, target_os = "linux")))]
 mod shared_mmu_tests;

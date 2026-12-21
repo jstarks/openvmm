@@ -112,7 +112,7 @@ describes the source definitions.
 
   The separate experimental `snp-prototype` build accepts
   `--strudel-snp-bootstrap` with one VP and either 512 MiB or 2 GiB RAM,
-  Linux direct or UEFI boot, `--nested-virt`, `--strudel-psp <port>` and
+  Linux direct or UEFI boot, `--nested-virt`, `--psp <port>` and
   `--amd-iommu <root>`. CPU, firmware and IOMMU share the selected RMP layout.
   Linux direct boot reserves it through the kernel command line; UEFI receives
   a platform-reserved memory-map entry. The 2 GiB profile reserves 16 MiB at
@@ -560,8 +560,9 @@ as a generic initiator for a NUMA node:
 ### Attaching devices to PCIe
 
 `--psp <port>` attaches a PSP PCI device using the platform's PSP command
-backend. OpenVMM does not provide a default backend; VM startup fails if
-the platform has not registered one.
+backend. With the `snp-prototype` feature, Strudel supplies its software
+PSP backend for the nested SEV profile. VM startup fails if the selected
+platform has no PSP backend.
 
 Several device types support the `pcie_port=<name>` option to attach to a
 PCIe root port. The syntax varies slightly between device types:

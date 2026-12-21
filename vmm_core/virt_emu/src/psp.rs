@@ -6,22 +6,18 @@
 use ::psp::CommandBackend;
 use ::psp::resolver::ResolvedPspBackend;
 use guestmem::GuestMemory;
-use hypervisor_resources::StrudelPspBackendHandle;
-use pci_resources::snp_bootstrap_rmp;
 use psp_resources::PspBackendKind;
 use std::convert::Infallible;
 use std::task::Context;
 use std::task::Poll;
 use strudel_snp_firmware::Firmware;
 use strudel_snp_firmware::Memory;
-use vm_resource::AsyncResolveResource;
-use vm_resource::IntoResource;
 use vm_resource::PlatformResource;
-use vm_resource::ResourceResolver;
-use vm_resource::declare_static_async_resolver;
+use vm_resource::ResolveResource;
 use x86_system::arch::snp::RmpLayout;
 use x86_system::memory::physical::RmpDomain;
 
+#[derive(Clone)]
 struct PhysicalMemory(GuestMemory, RmpDomain);
 
 impl Memory for PhysicalMemory {
@@ -111,8 +107,20 @@ impl CommandBackend for StrudelBackend {
     }
 }
 
-/// Resolves the Strudel PSP command provider.
-pub struct StrudelPspBackendResolver;
+#[derive(Clone)]
+pub(crate) struct StrudelPspBackendResolver {
+    memory: PhysicalMemory,
+    rmp: Option<RmpLayout>,
+}
+
+impl StrudelPspBackendResolver {
+    pub(crate) fn new(ram: GuestMemory, domain: RmpDomain, rmp: Option<RmpLayout>) -> Self {
+        Self {
+            memory: PhysicalMemory(ram, domain),
+            rmp,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct RmpDomainResolver(pub RmpDomain);
@@ -125,9 +133,7 @@ impl iommu_common::SnpRmpLayout for RmpDomainResolver {
     }
 }
 
-impl vm_resource::ResolveResource<pci_resources::SnpRmpLayoutKind, PlatformResource>
-    for RmpDomainResolver
-{
+impl ResolveResource<pci_resources::SnpRmpLayoutKind, PlatformResource> for RmpDomainResolver {
     type Output = std::sync::Arc<dyn iommu_common::SnpRmpLayout>;
     type Error = Infallible;
 
@@ -136,64 +142,18 @@ impl vm_resource::ResolveResource<pci_resources::SnpRmpLayoutKind, PlatformResou
     }
 }
 
-pub(crate) enum RmpDomainKind {}
-
-impl vm_resource::ResourceKind for RmpDomainKind {
-    const NAME: &'static str = "strudel_rmp_domain";
-}
-
-impl vm_resource::CanResolveTo<RmpDomain> for RmpDomainKind {
-    type Input<'a> = ();
-}
-
-impl vm_resource::ResolveResource<RmpDomainKind, PlatformResource> for RmpDomainResolver {
-    type Output = RmpDomain;
+impl ResolveResource<PspBackendKind, PlatformResource> for StrudelPspBackendResolver {
+    type Output = ResolvedPspBackend;
     type Error = Infallible;
 
-    fn resolve(&self, _: PlatformResource, _: ()) -> Result<RmpDomain, Infallible> {
-        Ok(self.0.clone())
-    }
-}
-
-declare_static_async_resolver!(
-    StrudelPspBackendResolver,
-    (PspBackendKind, StrudelPspBackendHandle),
-);
-
-#[async_trait::async_trait]
-impl AsyncResolveResource<PspBackendKind, StrudelPspBackendHandle> for StrudelPspBackendResolver {
-    type Output = ResolvedPspBackend;
-    type Error = anyhow::Error;
-
-    async fn resolve(
-        &self,
-        resolver: &ResourceResolver,
-        _resource: StrudelPspBackendHandle,
-        _input: <PspBackendKind as vm_resource::CanResolveTo<Self::Output>>::Input<'_>,
-    ) -> Result<Self::Output, Self::Error> {
-        let host = resolver
-            .resolve::<pci_resources::PspHostMemoryKind, _>(PlatformResource.into_resource(), ())
-            .await?;
-        let domain = resolver
-            .resolve::<RmpDomainKind, _>(PlatformResource.into_resource(), ())
-            .await?;
-        let rmp = if let Some(size) = host.snp_bootstrap_memory_size {
-            let (base, end) = snp_bootstrap_rmp(size)
-                .ok_or_else(|| anyhow::anyhow!("unsupported SNP bootstrap memory size"))?;
-            Some(
-                RmpLayout::new(base, end - 1, size)
-                    .map_err(|error| anyhow::anyhow!("invalid SNP bootstrap RMP: {error:?}"))?,
-            )
-        } else {
-            None
-        };
+    fn resolve(&self, _: PlatformResource, _: ()) -> Result<Self::Output, Self::Error> {
         let mut chip_id = [0; 64];
         for chunk in chip_id.chunks_exact_mut(16) {
             chunk.copy_from_slice(&<[u8; 16]>::from(guid::Guid::new_random()));
         }
         Ok(ResolvedPspBackend(Box::new(StrudelBackend {
-            firmware: Firmware::new(rmp).with_chip_id(chip_id),
-            ram: PhysicalMemory(host.memory, domain),
+            firmware: Firmware::new(self.rmp).with_chip_id(chip_id),
+            ram: self.memory.clone(),
         })))
     }
 }
@@ -201,7 +161,7 @@ impl AsyncResolveResource<PspBackendKind, StrudelPspBackendHandle> for StrudelPs
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vm_resource::ResolveResource;
+    use pci_resources::snp_bootstrap_rmp;
 
     #[test]
     fn bootstrap_profiles_cover_ram_without_overrunning_the_rmp() {
@@ -219,13 +179,12 @@ mod tests {
     fn firmware_and_cpu_leases_share_the_resolved_domain() {
         let partition = crate::native_memory::PartitionMemory::new();
         let resolver = RmpDomainResolver(partition.rmp_domain().clone());
-        let domain = <RmpDomainResolver as ResolveResource<RmpDomainKind, _>>::resolve(
-            &resolver,
-            PlatformResource,
-            (),
+        let firmware = StrudelPspBackendResolver::new(
+            GuestMemory::empty(),
+            partition.rmp_domain().clone(),
+            None,
         )
-        .unwrap();
-        let firmware = PhysicalMemory(GuestMemory::empty(), domain);
+        .memory;
         let cpu = partition.partition();
         let mutation = firmware.rmp_domain().begin_mutation().unwrap();
         assert!(cpu.rmp_domain().begin_mutation().is_none());

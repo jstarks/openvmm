@@ -1117,14 +1117,9 @@ flags:
     #[clap(long, value_name = "PORT", conflicts_with("pcat"))]
     pub psp: Option<String>,
 
-    /// Attach the experimental Strudel PSP mailbox to a PCIe port.
-    #[cfg(feature = "snp-prototype")]
-    #[clap(long, requires("nested_virt"), conflicts_with("pcat"))]
-    pub strudel_psp: Option<String>,
-
     /// Use the experimental one-VP SNP host profile.
     #[cfg(all(feature = "snp-prototype", guest_arch = "x86_64"))]
-    #[clap(long, requires_all(["strudel_psp", "amd_iommu"]))]
+    #[clap(long, requires_all(["psp", "amd_iommu", "nested_virt"]))]
     pub strudel_snp_bootstrap: bool,
 
     /// attach an ide drive (can be passed multiple times)

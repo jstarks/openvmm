@@ -1712,26 +1712,20 @@ impl InitializedVm {
         let halt_vps = Arc::new(halt_vps);
 
         resolver.add_resolver(vmm_core::platform_resolvers::HaltResolver(halt_vps.clone()));
-        let snp_bootstrap = matches!(
-            cfg.hypervisor.strudel_psp,
-            Some(openvmm_defs::config::StrudelPspMode::SnpBootstrap)
-        );
-        let (snp_bootstrap_memory_size, snp_rmp) = if snp_bootstrap {
+        let snp_bootstrap = cfg.hypervisor.strudel_snp_bootstrap;
+        let snp_rmp = if snp_bootstrap {
             let ram_end = mem_layout
                 .ram()
                 .iter()
                 .map(|range| range.range.end())
                 .max()
                 .context("SNP bootstrap requires RAM")?;
-            (
-                Some(ram_end),
-                Some(
-                    pci_resources::snp_bootstrap_rmp(ram_end)
-                        .context("unsupported SNP bootstrap memory size")?,
-                ),
+            Some(
+                pci_resources::snp_bootstrap_rmp(ram_end)
+                    .context("unsupported SNP bootstrap memory size")?,
             )
         } else {
-            (None, None)
+            None
         };
         let snp_rmp_provider = if snp_bootstrap {
             Some(
@@ -1746,14 +1740,6 @@ impl InitializedVm {
         } else {
             None
         };
-        if cfg.hypervisor.strudel_psp.is_some() {
-            resolver.add_resolver(vmm_core::platform_resolvers::PspHostMemoryResolver(
-                pci_resources::PspHostMemory {
-                    memory: gm.clone(),
-                    snp_bootstrap_memory_size,
-                },
-            ));
-        }
         #[cfg(guest_arch = "x86_64")]
         let ioapic_routing = {
             let conn = ioapic_iommu_wiring::IoApicRoutingConnection::new(
